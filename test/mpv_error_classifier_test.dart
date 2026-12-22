@@ -1,5 +1,7 @@
 import 'package:cupo_x/core/player/mpv_error_classifier.dart';
+import 'package:cupo_x/core/player/player_aspect_mode.dart';
 import 'package:cupo_x/core/update/update_service.dart';
+import 'package:cupo_x/core/utils/device_profile.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -92,6 +94,10 @@ void main() {
         'Error loading file',
         'Loading failed',
         'Unknown fatal demuxer failure',
+        'Use the --load-unsafe-playlists option to load it anyway.',
+        'Refusing to load potentially unsafe URL from a playlist.',
+        'hwdec failed: use --load-unsafe-playlists',
+        'hwdec failed: refusing to load potentially unsafe URL from a playlist.',
       ];
 
       for (final msg in fatalSamples) {
@@ -341,8 +347,106 @@ void main() {
     });
   });
 
-  test('app version metadata matches 1.0.30+31 release bump', () {
-    expect(kAppVersion, '1.0.30');
-    expect(kAppBuildNumber, 31);
+  group('MpvNativeConfig', () {
+    const protocols = 'file,http,https,tcp,tls,crypto,data,udp,rtp';
+    const demuxer =
+        'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,'
+        'http_persistent=0,max_reload=5,protocol_whitelist=[$protocols]';
+    for (final constrained in [false, true]) {
+      for (final live in [false, true]) {
+        final device = constrained ? 'constrained TV' : 'desktop';
+        final mode = live ? 'live' : 'VOD';
+        test('$device $mode keeps buffers, decoder and all aspect modes', () {
+          final buffers = CupoDeviceProfile.recommendedMpvBufferProfile(
+            isConstrained: constrained,
+            isLiveMode: live,
+          );
+          expect(MpvNativeConfig.defaultProtocolWhitelist.join(','), protocols);
+          for (final hardware in [false, true]) {
+            for (final spec in PlayerAspectSpec.cycleOrder) {
+              final properties = MpvNativeConfig.buildProperties(
+                cacheSecs: buffers.cacheSecs,
+                demuxerMaxBytes: buffers.demuxerMaxBytes,
+                demuxerBackBytes: buffers.demuxerBackBytes,
+                streamBufferBytes: buffers.streamBufferBytes,
+                hardwareDecode: hardware,
+                aspectOverride: spec.mpvAspectOverride,
+                keepAspect: spec.mpvKeepAspect,
+                panscan: spec.mpvPanscan,
+              );
+              final expected = {
+                'cache': 'yes',
+                'cache-secs': '${buffers.cacheSecs}',
+                'demuxer-max-bytes': '${buffers.demuxerMaxBytes}',
+                'demuxer-max-back-bytes': '${buffers.demuxerBackBytes}',
+                'demuxer-readahead-secs': '${buffers.cacheSecs}',
+                'stream-buffer-size': '${buffers.streamBufferBytes}',
+                'network-timeout': '20',
+                'load-unsafe-playlists': 'yes',
+                'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+                'demuxer-lavf-o': demuxer,
+                'hwdec': hardware ? 'auto-safe' : 'no',
+                'hr-seek': 'no',
+                'video-aspect-override': spec.mpvAspectOverride,
+                'keepaspect': spec.mpvKeepAspect,
+                'panscan': spec.mpvPanscan,
+              };
+              expect(properties, expected, reason: 'hwdec=$hardware aspect=${spec.id}');
+              expect(properties.keys, orderedEquals(expected.keys));
+            }
+          }
+        });
+      }
+    }
+
+    const options = {
+      'cache': 'yes',
+      'network-timeout': '20',
+      'load-unsafe-playlists': 'yes',
+      'demuxer-lavf-o': demuxer,
+    };
+
+    test('reports one unsupported option and awaits the others in order', () async {
+      final events = <String>[];
+      final failure = UnsupportedError('network-timeout');
+      await MpvNativeConfig.applyProperties(
+        options,
+        (key, value) async {
+          events.add('start $key');
+          await Future<void>.value();
+          if (key == 'network-timeout') throw failure;
+          events.add('set $key=$value');
+        },
+        onError: (key, error) {
+          expect(error, same(failure));
+          events.add('error $key');
+        },
+      );
+      expect(events, [
+        'start cache',
+        'set cache=yes',
+        'start network-timeout',
+        'error network-timeout',
+        'start load-unsafe-playlists',
+        'set load-unsafe-playlists=yes',
+        'start demuxer-lavf-o',
+        'set demuxer-lavf-o=$demuxer',
+      ]);
+    });
+
+    test('stops before the next property when the player is disposed', () async {
+      final keys = <String>[];
+      await MpvNativeConfig.applyProperties(
+        options,
+        (key, value) async => keys.add(key),
+        shouldContinue: () => keys.length < 2,
+      );
+      expect(keys, ['cache', 'network-timeout']);
+    });
+  });
+
+  test('app version metadata matches 1.0.31+32 release bump', () {
+    expect(kAppVersion, '1.0.31');
+    expect(kAppBuildNumber, 32);
   });
 }

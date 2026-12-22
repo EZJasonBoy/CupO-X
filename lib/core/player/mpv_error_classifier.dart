@@ -1,3 +1,60 @@
+/// Shared native playback options for both VOD and live streams.
+abstract final class MpvNativeConfig {
+  static const List<String> defaultProtocolWhitelist = [
+    'file', 'http', 'https', 'tcp', 'tls', 'crypto', 'data', 'udp', 'rtp',
+  ];
+  static const String defaultStreamLavfOptions =
+      'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
+  // mpv needs brackets to keep the comma-separated protocols in one value.
+  static const String defaultDemuxerLavfOptions =
+      'seg_max_retry=5,strict=experimental,allowed_extensions=ALL,'
+      'http_persistent=0,max_reload=5,'
+      'protocol_whitelist=[file,http,https,tcp,tls,crypto,data,udp,rtp]';
+
+  static Map<String, String> buildProperties({
+    required int cacheSecs,
+    required int demuxerMaxBytes,
+    required int demuxerBackBytes,
+    required int streamBufferBytes,
+    required bool hardwareDecode,
+    required String aspectOverride,
+    required String keepAspect,
+    required String panscan,
+  }) => {
+    'cache': 'yes',
+    'cache-secs': cacheSecs.toString(),
+    'demuxer-max-bytes': demuxerMaxBytes.toString(),
+    'demuxer-max-back-bytes': demuxerBackBytes.toString(),
+    'demuxer-readahead-secs': cacheSecs.toString(),
+    'stream-buffer-size': streamBufferBytes.toString(),
+    'network-timeout': '20',
+    'load-unsafe-playlists': 'yes',
+    'stream-lavf-o': defaultStreamLavfOptions,
+    'demuxer-lavf-o': defaultDemuxerLavfOptions,
+    'hwdec': hardwareDecode ? 'auto-safe' : 'no',
+    'hr-seek': 'no',
+    'video-aspect-override': aspectOverride,
+    'keepaspect': keepAspect,
+    'panscan': panscan,
+  };
+
+  static Future<void> applyProperties(
+    Map<String, String> properties,
+    Future<void> Function(String key, String value) setProperty, {
+    bool Function()? shouldContinue,
+    void Function(String key, Object error)? onError,
+  }) async {
+    for (final entry in properties.entries) {
+      if (shouldContinue?.call() == false) return;
+      try {
+        await setProperty(entry.key, entry.value);
+      } catch (error) {
+        onError?.call(entry.key, error);
+      }
+    }
+  }
+}
+
 /// Pure classifier and playback-advance self-heal tracker for `media_kit`
 /// (`libmpv`) `stream.error` logs.
 ///
@@ -63,6 +120,8 @@ class MpvErrorClassifier {
     'error loading',
     'end of file',
     'protocol not found',
+    'load-unsafe-playlists',
+    'unsafe url from a playlist',
     'permission denied',
     '403 forbidden',
     '404 not found',

@@ -305,36 +305,27 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _configureNativeMpv({required bool hardwareDecode}) async {
     if (_isDisposing || !mounted) return;
-    try {
-      final platform = _player?.platform;
-      if (platform is! NativePlayer) return;
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
 
-      final hwdec = hardwareDecode ? 'auto-safe' : 'no';
-      final spec = _aspectSpec;
-      final properties = <String, String>{
-        'cache': 'yes',
-        'cache-secs': _mpvBuffers.cacheSecs.toString(),
-        'demuxer-max-bytes': _mpvBuffers.demuxerMaxBytes.toString(),
-        'demuxer-max-back-bytes': _mpvBuffers.demuxerBackBytes.toString(),
-        'demuxer-readahead-secs': _mpvBuffers.cacheSecs.toString(),
-        'stream-buffer-size': _mpvBuffers.streamBufferBytes.toString(),
-        'network-timeout': '20',
-        'stream-lavf-o':
-            'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
-        'hwdec': hwdec,
-        'hr-seek': 'no',
-        'video-aspect-override': spec.mpvAspectOverride,
-        'keepaspect': spec.mpvKeepAspect,
-        'panscan': spec.mpvPanscan,
-      };
-
-      for (final entry in properties.entries) {
-        await _setMpvProperty(platform, entry.key, entry.value);
-        if (_isDisposing || !mounted) return;
-      }
-    } catch (e) {
-      debugPrint('[PlayerPage] mpv tuning failed: ${e.runtimeType}');
-    }
+    final spec = _aspectSpec;
+    final properties = MpvNativeConfig.buildProperties(
+      cacheSecs: _mpvBuffers.cacheSecs,
+      demuxerMaxBytes: _mpvBuffers.demuxerMaxBytes,
+      demuxerBackBytes: _mpvBuffers.demuxerBackBytes,
+      streamBufferBytes: _mpvBuffers.streamBufferBytes,
+      hardwareDecode: hardwareDecode,
+      aspectOverride: spec.mpvAspectOverride,
+      keepAspect: spec.mpvKeepAspect,
+      panscan: spec.mpvPanscan,
+    );
+    await MpvNativeConfig.applyProperties(
+      properties,
+      platform.setProperty,
+      shouldContinue: () => !_isDisposing && mounted,
+      onError: (key, error) =>
+          debugPrint('[PlayerPage] mpv $key failed: ${error.runtimeType}'),
+    );
   }
 
   Future<void> _setMpvProperty(

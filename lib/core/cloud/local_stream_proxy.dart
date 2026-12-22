@@ -447,9 +447,6 @@ class LocalStreamProxy {
       ).toString();
     }
 
-    String resolveTarget(String rawRef) =>
-        baseUri.resolve(rawRef.trim()).toString();
-
     for (final rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) {
@@ -463,18 +460,21 @@ class LocalStreamProxy {
           out.add(rawLine);
           continue;
         }
-        if (line.startsWith('#EXT-X-KEY') ||
-            line.startsWith('#EXT-X-MAP') ||
-            line.startsWith('#EXT-X-MEDIA')) {
-          final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA');
+        final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA:');
+        if (line.startsWith('#EXT-X-KEY:') ||
+            line.startsWith('#EXT-X-MAP:') ||
+            isMediaPlaylistAttr) {
           final rewrittenTag = line.replaceAllMapped(
             RegExp(r'URI="([^"]+)"'),
             (m) {
-              final ref = m.group(1) ?? '';
-              if (ref.isEmpty) return m.group(0)!;
-              final abs = resolveTarget(ref);
-              final route =
-                  (isMediaPlaylistAttr || isPlaylistUrl(abs)) ? '/hls.m3u8' : '/hls/seg';
+              final resolved = baseUri.resolve(m.group(1)!.trim());
+              if (resolved.scheme != 'http' && resolved.scheme != 'https') {
+                return m.group(0)!;
+              }
+              final abs = resolved.toString();
+              final route = isMediaPlaylistAttr || isPlaylistUrl(abs)
+                  ? '/hls.m3u8'
+                  : '/hls/seg';
               return 'URI="${buildLocalUrl(route, abs)}"';
             },
           );
@@ -485,7 +485,7 @@ class LocalStreamProxy {
         continue;
       }
 
-      final absUrl = resolveTarget(line);
+      final absUrl = baseUri.resolve(line).toString();
       final isSub = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
       final route = isSub ? '/hls.m3u8' : '/hls/seg';
       if (!isSub && outSegmentUrls != null) {
@@ -530,6 +530,7 @@ class LocalStreamProxy {
       for (var i = 0; i < lines.length; i++) {
         final t = lines[i].trim();
         if (i < discIdx) {
+          if (t.isEmpty) continue;
           if (t.startsWith('#EXTINF') ||
               t.startsWith('#EXT-X-BYTERANGE') ||
               !t.startsWith('#')) {
@@ -537,6 +538,15 @@ class LocalStreamProxy {
             continue;
           }
           if (skipping) continue;
+          // HLS derives implicit IVs from the original segment sequence.
+          const sequenceTag = '#EXT-X-MEDIA-SEQUENCE:';
+          if (t.startsWith(sequenceTag)) {
+            final sequence = int.tryParse(t.substring(sequenceTag.length), radix: 10);
+            if (sequence != null && sequence >= 0) {
+              kept.add('$sequenceTag${sequence + preUrls.length}');
+              continue;
+            }
+          }
           kept.add(lines[i]);
         } else if (i == discIdx) {
           continue;
@@ -561,6 +571,28 @@ class LocalStreamProxy {
       path: '/stream.mp4',
       queryParameters: {'token': token},
     ).toString();
+  }
+
+  // The detector searches up to 4096 bytes for the first TS sync byte.
+  static const _tsProbeBytes = 4096 + 188 * 5;
+
+  static ({Uint8List bytes, int strippedBytes}) stripCamouflageTsSegment(
+    Uint8List bytes,
+  ) {
+    final detected = detectCamouflageHeader(
+      bytes.length > _tsProbeBytes
+          ? Uint8List.sublistView(bytes, 0, _tsProbeBytes)
+          : bytes,
+    );
+    final offset = detected.headerOffset;
+    final fifthSync = offset + 188 * 4;
+    if (offset <= 0 ||
+        detected.contentType != 'video/mp2t' ||
+        bytes.length < fifthSync ||
+        (bytes.length > fifthSync && bytes[fifthSync] != 0x47)) {
+      return (bytes: bytes, strippedBytes: 0);
+    }
+    return (bytes: Uint8List.sublistView(bytes, offset), strippedBytes: offset);
   }
 
   /// Detects whether [bytes] already starts with a valid video container or has
@@ -1734,7 +1766,12 @@ class LocalStreamProxy {
     }
 
     if (!isPlainGet || entry.hlsCacheMaxBytes <= 0) {
-      await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+      await _servePassthrough(
+        request,
+        entry,
+        targetUrlOverride: segUrl,
+        stripCamouflageTs: isPlainGet,
+      );
       return;
     }
 
@@ -1775,7 +1812,12 @@ class LocalStreamProxy {
       }
     }
 
-    await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+    await _servePassthrough(
+      request,
+      entry,
+      targetUrlOverride: segUrl,
+      stripCamouflageTs: true,
+    );
   }
 
   void _scheduleHlsLookahead(_RegisteredStream entry, String currentSegUrl) {
@@ -1905,9 +1947,12 @@ class LocalStreamProxy {
       if (cancelToken.isCancelled || entry.disposed) return null;
       final bytes = builder.takeBytes();
       if (bytes.isEmpty) return null;
+      final segment = stripCamouflageTsSegment(bytes);
       final seg = _CachedHlsSegment(
-        bytes: bytes,
-        contentType: (ct != null && ct.isNotEmpty) ? ct : 'video/mp2t',
+        bytes: segment.bytes,
+        contentType: segment.strippedBytes > 0 || ct == null || ct.isEmpty
+            ? 'video/mp2t'
+            : ct,
       );
       entry.putCachedHlsSegment(segUrl, seg);
       return seg;
@@ -1929,6 +1974,7 @@ class LocalStreamProxy {
     HttpRequest request,
     _RegisteredStream entry, {
     String? targetUrlOverride,
+    bool stripCamouflageTs = false,
   }) async {
     final response = request.response;
     final cancelToken = _CancellationToken();
@@ -1984,13 +2030,42 @@ class LocalStreamProxy {
         );
       }
 
+      final prefix = stripCamouflageTs && upRes.statusCode == HttpStatus.ok
+          ? Uint8List(_tsProbeBytes)
+          : null;
+      var filled = 0;
+
+      void writePrefix(Uint8List bytes) {
+        final segment = stripCamouflageTsSegment(bytes);
+        if (segment.strippedBytes > 0) {
+          response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp2t');
+          if (upRes.contentLength >= segment.strippedBytes) {
+            response.contentLength = upRes.contentLength - segment.strippedBytes;
+          }
+        }
+        response.add(segment.bytes);
+      }
+
       final done = Completer<void>();
       sub = upRes.listen(
         (chunk) {
           if (cancelToken.isCancelled) return;
           entry.speedMeter.record(chunk.length);
           try {
-            response.add(chunk);
+            if (prefix == null || filled == prefix.length) {
+              response.add(chunk);
+              return;
+            }
+            final take = min(prefix.length - filled, chunk.length);
+            prefix.setRange(filled, filled + take, chunk);
+            filled += take;
+            if (filled < prefix.length) return;
+            writePrefix(prefix);
+            if (take < chunk.length) {
+              response.add(chunk is Uint8List
+                  ? Uint8List.sublistView(chunk, take)
+                  : chunk.sublist(take));
+            }
           } catch (_) {
             cancelAll();
             if (!done.isCompleted) done.complete();
@@ -2005,6 +2080,9 @@ class LocalStreamProxy {
         cancelOnError: true,
       );
       await done.future;
+      if (prefix != null && filled > 0 && filled < prefix.length) {
+        writePrefix(Uint8List.sublistView(prefix, 0, filled));
+      }
       await response.flush();
       await response.close();
     } catch (_) {
