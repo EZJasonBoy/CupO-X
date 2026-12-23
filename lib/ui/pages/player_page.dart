@@ -13,15 +13,18 @@ import '../../core/cloud/local_stream_proxy.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/live_models.dart';
 import '../../core/models/playback_models.dart' hide SubtitleTrack;
+import '../../core/models/playback_models.dart' as playback_models show SubtitleTrack;
 import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
 import '../../core/player/mpv_error_classifier.dart';
+import '../../core/player/subtitle_support.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
+import '../../core/utils/doh_resolver.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/episode_picker_widgets.dart';
@@ -143,6 +146,19 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _episodeIndex;
   int _pendingSeekMs = 0;
   List<StreamVariant> _variants = const [];
+  List<playback_models.SubtitleTrack> _externalSubtitles = const [];
+  final List<String> _externalSubtitleProxyTokens = [];
+  final Map<String, String> _externalSubtitleProxyUrls = {};
+  final Set<String> _attachedExternalSubUrlsForOpen = {};
+  final Set<String> _externalSubtitleTitlesForOpen = {};
+  bool _supportsPgsDecoder = true;
+  SubtitleRenderMode _subtitleRenderMode = SubtitleRenderMode.flutterOverlay;
+  String? _activeSubtitleTrackId;
+  bool _userDisabledSubtitles = false;
+  String? _userPreferredSubtitleKey;
+  int _openMediaToken = 0;
+  int _autoSelectedSubOpenToken = -1;
+  bool _hasExternalTracksEvaluatedForOpen = false;
   int _selectedVariantIndex = 0;
   String? _activeProxyToken;
   bool _isProxyAccelerated = false;
@@ -229,6 +245,8 @@ class _PlayerPageState extends State<PlayerPage> {
   int? _doviContainerProfile;
   String? _activeStreamUrl;
   Map<String, String> _activeStreamHeaders = const {};
+  String? _activeUpstreamStreamUrl;
+  Map<String, String> _activeUpstreamStreamHeaders = const {};
   String? _mpvColorMatrix;
   String? _mpvColorLevels;
   String? _mpvPrimaries;
@@ -326,6 +344,20 @@ class _PlayerPageState extends State<PlayerPage> {
       onError: (key, error) =>
           debugPrint('[PlayerPage] mpv $key failed: ${error.runtimeType}'),
     );
+    try {
+      final raw = await platform.getProperty('decoder-list');
+      final supported = SubtitleSupport.hasPgsDecoderInList(raw.toString());
+      if (_isDisposing || !mounted) return;
+      if (supported != _supportsPgsDecoder) {
+        _supportsPgsDecoder = supported;
+        final existingSubs = _player?.state.tracks.subtitle;
+        if (existingSubs != null && existingSubs.isNotEmpty) {
+          _handleSubtitleTracksUpdated(existingSubs, forceReevaluate: true);
+        }
+      }
+    } catch (error) {
+      debugPrint('[PlayerPage] decoder-list unavailable: ${error.runtimeType}');
+    }
   }
 
   Future<void> _setMpvProperty(
@@ -470,6 +502,254 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  Future<void> _releaseExternalSubtitleProxies() async {
+    final tokens = List<String>.of(_externalSubtitleProxyTokens);
+    _externalSubtitleProxyTokens.clear();
+    _externalSubtitleProxyUrls.clear();
+    _attachedExternalSubUrlsForOpen.clear();
+    _externalSubtitleTitlesForOpen.clear();
+    for (final token in tokens) {
+      await widget.sourceManager.panResolver.unregisterSubtitleProxy(token);
+    }
+  }
+
+  SubtitleViewConfiguration _buildSubtitleViewConfiguration() {
+    return SubtitleViewConfiguration(
+      visible: _subtitleRenderMode == SubtitleRenderMode.flutterOverlay,
+      style: const TextStyle(
+        color: Colors.white,
+        fontSize: 24,
+        fontWeight: FontWeight.w600,
+        shadows: [
+          Shadow(color: Colors.black, blurRadius: 8),
+        ],
+      ),
+      padding: const EdgeInsets.only(bottom: 36),
+    );
+  }
+
+  bool _isExternalSubtitleTrack(SubtitleTrack track) {
+    if (track.uri) return true;
+    final title = (track.title ?? '').trim().toLowerCase();
+    return title.isNotEmpty && _externalSubtitleTitlesForOpen.contains(title);
+  }
+
+  SubtitleTrackDescriptor _describeSubtitleTrack(SubtitleTrack track) {
+    final isExternal = _isExternalSubtitleTrack(track);
+    var sourceUrl = track.uri ? track.id : '';
+    if (sourceUrl.isEmpty && isExternal) {
+      final titleLower = (track.title ?? '').trim().toLowerCase();
+      for (final ext in _externalSubtitles) {
+        if (ext.title.trim().toLowerCase() == titleLower) {
+          sourceUrl = ext.url;
+          break;
+        }
+      }
+    }
+    return SubtitleTrackDescriptor(
+      id: track.id,
+      title: track.title ?? '',
+      language: track.language ?? '',
+      codec: track.codec ?? '',
+      decoder: track.decoder ?? '',
+      isDefault: track.isDefault ?? false,
+      isImage: track.image ?? false,
+      isExternal: isExternal,
+      sourceUrl: sourceUrl,
+    );
+  }
+
+  String _subtitlePreferenceKey(SubtitleTrack track) {
+    final title = (track.title ?? '').trim().toLowerCase();
+    final lang = (track.language ?? '').trim().toLowerCase();
+    final codec = (track.codec ?? '').trim().toLowerCase();
+    return '$title|$lang|$codec|${_isExternalSubtitleTrack(track)}';
+  }
+
+  Future<void> _applySubtitleRenderMode(
+    SubtitleRenderDecision decision, {
+    bool showUnsupportedPgsHint = false,
+  }) async {
+    final platform = _player?.platform;
+    if (platform is NativePlayer) {
+      await _setMpvProperty(platform, 'sub-visibility', decision.mpvSubVisibility);
+      await _setMpvProperty(platform, 'sub-ass', decision.mpvSubAss);
+    }
+    if (_isDisposing || !mounted) return;
+    _subtitleRenderMode = decision.mode;
+    _videoKey.currentState?.update(
+      subtitleViewConfiguration: _buildSubtitleViewConfiguration(),
+    );
+    setState(() {});
+    if (showUnsupportedPgsHint && decision.isUnsupportedPgs) {
+      _showHudHint('当前平台内核暂不支持 PGS 蓝光位图字幕，请切换文本或外挂字幕');
+    }
+  }
+
+  Future<void> _syncSubtitleRenderModeForTrack(
+    SubtitleTrack track, {
+    bool showUnsupportedPgsHint = false,
+  }) async {
+    final isOff = track.id == 'no' || track.id == 'auto';
+    if (isOff) {
+      await _applySubtitleRenderMode(
+        SubtitleSupport.decideRenderMode(isOff: true, isBitmap: false),
+      );
+      return;
+    }
+    final descriptor = _describeSubtitleTrack(track);
+    final isPgs = SubtitleSupport.isPgsSubtitle(
+      codec: descriptor.codec,
+      title: descriptor.title,
+      sourceUrl: descriptor.sourceUrl,
+    );
+    final isBitmap = SubtitleSupport.isBitmapSubtitle(
+      codec: descriptor.codec,
+      decoder: descriptor.decoder,
+      isImage: descriptor.isImage,
+      title: descriptor.title,
+      sourceUrl: descriptor.sourceUrl,
+    );
+    final decision = SubtitleSupport.decideRenderMode(
+      isOff: false,
+      isBitmap: isBitmap,
+      isPgs: isPgs,
+      supportsPgsDecoder: _supportsPgsDecoder,
+    );
+    await _applySubtitleRenderMode(
+      decision,
+      showUnsupportedPgsHint: showUnsupportedPgsHint,
+    );
+  }
+
+  Future<void> _applySelectedSubtitleTrack(
+    SubtitleTrack track, {
+    required bool userInitiated,
+  }) async {
+    if (_isDisposing || !mounted) return;
+    _activeSubtitleTrackId = track.id;
+    await _player?.setSubtitleTrack(track);
+    if (_isDisposing || !mounted) return;
+    await _syncSubtitleRenderModeForTrack(
+      track,
+      showUnsupportedPgsHint: userInitiated,
+    );
+  }
+
+  void _selectSubtitleTrackByUser(SubtitleTrack track) {
+    _userDisabledSubtitles = false;
+    _userPreferredSubtitleKey = _subtitlePreferenceKey(track);
+    _autoSelectedSubOpenToken = _openMediaToken;
+    unawaited(_applySelectedSubtitleTrack(track, userInitiated: true));
+  }
+
+  void _disableSubtitlesByUser() {
+    _userDisabledSubtitles = true;
+    _userPreferredSubtitleKey = null;
+    _activeSubtitleTrackId = null;
+    _autoSelectedSubOpenToken = _openMediaToken;
+    _player?.setSubtitleTrack(SubtitleTrack.no());
+    unawaited(
+      _applySubtitleRenderMode(
+        SubtitleSupport.decideRenderMode(isOff: true, isBitmap: false),
+      ),
+    );
+  }
+
+  void _handleSubtitleTracksUpdated(
+    List<SubtitleTrack> rawTracks, {
+    bool forceReevaluate = false,
+  }) {
+    if (_isDisposing || !mounted || _isNativeEdrActive) return;
+    final realTracks =
+        rawTracks.where((t) => t.id != 'auto' && t.id != 'no').toList();
+
+    if (_userDisabledSubtitles) {
+      if (_activeSubtitleTrackId != null ||
+          _subtitleRenderMode != SubtitleRenderMode.off) {
+        _activeSubtitleTrackId = null;
+        _player?.setSubtitleTrack(SubtitleTrack.no());
+        unawaited(
+          _applySubtitleRenderMode(
+            SubtitleSupport.decideRenderMode(isOff: true, isBitmap: false),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (realTracks.isEmpty) {
+      if (_subtitleRenderMode != SubtitleRenderMode.off) {
+        unawaited(
+          _applySubtitleRenderMode(
+            SubtitleSupport.decideRenderMode(isOff: true, isBitmap: false),
+          ),
+        );
+      }
+      return;
+    }
+
+    final preferredKey = _userPreferredSubtitleKey;
+    if (preferredKey != null && _autoSelectedSubOpenToken != _openMediaToken) {
+      for (final t in realTracks) {
+        if (_subtitlePreferenceKey(t) == preferredKey) {
+          _autoSelectedSubOpenToken = _openMediaToken;
+          unawaited(_applySelectedSubtitleTrack(t, userInitiated: false));
+          return;
+        }
+      }
+    }
+
+    final hasExternalNow = realTracks.any(_isExternalSubtitleTrack);
+    final shouldAutoPick = _autoSelectedSubOpenToken != _openMediaToken ||
+        (preferredKey == null &&
+            hasExternalNow &&
+            !_hasExternalTracksEvaluatedForOpen) ||
+        (forceReevaluate && preferredKey == null);
+
+    if (shouldAutoPick) {
+      _autoSelectedSubOpenToken = _openMediaToken;
+      if (hasExternalNow) _hasExternalTracksEvaluatedForOpen = true;
+      final descriptors = realTracks.map(_describeSubtitleTrack).toList();
+      final bestIndex = SubtitleSupport.pickPreferredSubtitleIndex(
+        descriptors,
+        supportsPgsDecoder: _supportsPgsDecoder,
+      );
+      if (bestIndex >= 0 && bestIndex < realTracks.length) {
+        unawaited(
+          _applySelectedSubtitleTrack(
+            realTracks[bestIndex],
+            userInitiated: false,
+          ),
+        );
+      }
+      return;
+    }
+
+    final activeId = _activeSubtitleTrackId ?? _player?.state.track.subtitle.id;
+    if (activeId != null && activeId != 'no' && activeId != 'auto') {
+      for (final t in realTracks) {
+        if (t.id == activeId) {
+          unawaited(_syncSubtitleRenderModeForTrack(t));
+          break;
+        }
+      }
+    }
+  }
+
+  void _resetSubtitleStateForOpen() {
+    _openMediaToken++;
+    _attachedExternalSubUrlsForOpen.clear();
+    _externalSubtitleTitlesForOpen.clear();
+    _activeSubtitleTrackId = null;
+    _hasExternalTracksEvaluatedForOpen = false;
+    final platform = _player?.platform;
+    if (platform is NativePlayer) {
+      unawaited(_setMpvProperty(platform, 'sub-visibility', 'no'));
+      unawaited(_setMpvProperty(platform, 'sub-ass', 'no'));
+    }
+  }
+
   void _publishProgress() {
     if (!_showOsd || widget.isLiveMode) return;
     _timeline.value = (
@@ -521,6 +801,30 @@ class _PlayerPageState extends State<PlayerPage> {
   void _bindPlayerStreams() {
     final player = _player;
     if (player == null) return;
+    _subs.add(
+      player.stream.tracks.listen((tracks) {
+        if (_isDisposing || !mounted) return;
+        _handleSubtitleTracksUpdated(tracks.subtitle);
+      }),
+    );
+    _subs.add(
+      player.stream.track.listen((track) {
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        final sub = track.subtitle;
+        if (sub.id == 'no') {
+          _activeSubtitleTrackId = null;
+          unawaited(_syncSubtitleRenderModeForTrack(sub));
+          return;
+        }
+        if (sub.id == 'auto') return;
+        final matched = player.state.tracks.subtitle.firstWhere(
+          (t) => t.id == sub.id,
+          orElse: () => sub,
+        );
+        _activeSubtitleTrackId = matched.id;
+        unawaited(_syncSubtitleRenderModeForTrack(matched));
+      }),
+    );
     _subs.add(
       player.stream.playing.listen((playing) {
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
@@ -786,6 +1090,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final url = _activeStreamUrl;
     if (url != null && url.isNotEmpty) {
       _streamErrorSelfHeal.clear();
+      _resetSubtitleStateForOpen();
+      final openToken = _openMediaToken;
       await _mpvTuningFuture;
       if (_isDisposing || !mounted) return;
       await _player?.open(
@@ -795,6 +1101,8 @@ class _PlayerPageState extends State<PlayerPage> {
               _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
         ),
       );
+      if (_isDisposing || !mounted) return;
+      await _attachExternalSubtitlesForCurrentOpen(openToken);
       if (_isDisposing || !mounted) return;
       await _player?.setRate(_speed);
       if (_isDisposing || !mounted) return;
@@ -1218,6 +1526,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.clear();
     unawaited(_persistWatchProgress());
     unawaited(_releaseActiveProxy(notify: false));
+    unawaited(_releaseExternalSubtitleProxies());
     if (_isApple && !widget.testDisableNativePlayer) {
       _nativeEdrChannel.setMethodCallHandler(null);
       unawaited(_disposeNativeEdrPlayer());
@@ -1367,6 +1676,11 @@ class _PlayerPageState extends State<PlayerPage> {
     });
 
     await _releaseActiveProxy();
+    await _releaseExternalSubtitleProxies();
+    _externalSubtitles = const [];
+    _userDisabledSubtitles = false;
+    _userPreferredSubtitleKey = null;
+    _activeSubtitleTrackId = null;
     if (_isDisposing || !mounted || seq != _loadSeq) return;
 
     try {
@@ -1392,6 +1706,7 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
             ];
       _hasAutoSwitchedThrottledStream = false;
+      _externalSubtitles = stream.subtitles;
       _throttleGuard.reset();
 
       setState(() {
@@ -1529,6 +1844,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _isProxyAccelerated = prepared.isProxied;
     _activeStreamUrl = prepared.url;
     _activeStreamHeaders = prepared.headers;
+    _activeUpstreamStreamUrl = variant.url;
+    _activeUpstreamStreamHeaders = variant.headers;
 
     if (_isApple && prepared.isProxied && prepared.proxyToken != null) {
       final probeStats = await widget.sourceManager.panResolver
@@ -1570,12 +1887,16 @@ class _PlayerPageState extends State<PlayerPage> {
 
     final player = _player;
     if (player != null) {
+      _resetSubtitleStateForOpen();
+      final openToken = _openMediaToken;
       await player.open(
         Media(
           prepared.url,
           httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
         ),
       );
+      if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
+      await _attachExternalSubtitlesForCurrentOpen(openToken);
       if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
       _scheduleDoviSync();
       await player.setRate(_speed);
@@ -1586,6 +1907,186 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     _persistWatchProgress();
     _scheduleOsdAutoHide();
+  }
+
+  static bool _shouldForwardStreamHeadersToSubtitle(Uri subUri, Uri? streamUri) {
+    final subHost = subUri.host.toLowerCase();
+    final streamHost = streamUri?.host.toLowerCase() ?? '';
+    if (subHost.isEmpty) return false;
+    if (streamHost.isNotEmpty && subHost == streamHost) return true;
+    if (DohResolver.isDomesticCloudDriveHost(subHost) &&
+        streamHost.isNotEmpty &&
+        DohResolver.isDomesticCloudDriveHost(streamHost)) {
+      bool isQuark(String h) => h.contains('quark.cn') || h.contains('quark.sm.cn');
+      bool isUc(String h) => h.contains('uc.cn') || h.contains('ucweb.com');
+      bool isBaidu(String h) =>
+          h.contains('baidu.com') || h.contains('baidupcs.com');
+      return (isQuark(subHost) && isQuark(streamHost)) ||
+          (isUc(subHost) && isUc(streamHost)) ||
+          (isBaidu(subHost) && isBaidu(streamHost));
+    }
+    return false;
+  }
+
+  static String _preferredSubtitleFileName(
+    playback_models.SubtitleTrack subtitle,
+    Uri uri,
+  ) {
+    if (SubtitleSupport.isSubtitleFileName(subtitle.title)) {
+      return subtitle.title.trim();
+    }
+    return uri.pathSegments.isNotEmpty ? uri.pathSegments.last : 'subtitle.srt';
+  }
+
+  static String _subtitleStem(String fileName) {
+    final trimmed = fileName.trim().toLowerCase();
+    final dot = trimmed.lastIndexOf('.');
+    return dot > 0 ? trimmed.substring(0, dot) : trimmed;
+  }
+
+  static Map<String, String> _mergeExternalSubtitleHeaders(
+    playback_models.SubtitleTrack subtitle,
+    Uri subUri,
+    Uri? streamUri,
+    Map<String, String> streamHeaders,
+  ) {
+    final merged = <String, String>{...subtitle.headers};
+    if (_shouldForwardStreamHeadersToSubtitle(subUri, streamUri) &&
+        streamHeaders.isNotEmpty) {
+      final existingLowerKeys =
+          merged.keys.map((k) => k.toLowerCase()).toSet();
+      for (final entry in streamHeaders.entries) {
+        if (!existingLowerKeys.contains(entry.key.toLowerCase())) {
+          merged[entry.key] = entry.value;
+        }
+      }
+    }
+    return merged;
+  }
+
+  Future<void> _attachExternalSubtitlesForCurrentOpen(int openToken) async {
+    if (_externalSubtitles.isEmpty || _isDisposing || !mounted) return;
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
+
+    final streamUri =
+        Uri.tryParse(_activeUpstreamStreamUrl ?? _activeStreamUrl ?? '');
+    final streamHeaders = _activeUpstreamStreamHeaders.isNotEmpty
+        ? _activeUpstreamStreamHeaders
+        : _activeStreamHeaders;
+
+    // Pair VobSub `.idx` tracks with their sibling `.sub` data files so both
+    // share one `/sub/<token>/` directory when `mpv` loads `<base>.idx` and
+    // fetches `<base>.sub` by relative path.
+    final subTracksByStem = <String, ({playback_models.SubtitleTrack track, Uri uri})>{};
+    final idxCandidates = <({playback_models.SubtitleTrack track, Uri uri, String stem})>[];
+    for (final subtitle in _externalSubtitles) {
+      final subUrl = subtitle.url.trim();
+      final uri = Uri.tryParse(subUrl);
+      if (subUrl.isEmpty ||
+          uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https')) {
+        continue;
+      }
+      final fileName = _preferredSubtitleFileName(subtitle, uri);
+      final lowerName = fileName.toLowerCase();
+      if (lowerName.endsWith('.sub')) {
+        subTracksByStem.putIfAbsent(
+          _subtitleStem(fileName),
+          () => (track: subtitle, uri: uri),
+        );
+      } else if (lowerName.endsWith('.idx')) {
+        idxCandidates.add(
+          (track: subtitle, uri: uri, stem: _subtitleStem(fileName)),
+        );
+      }
+    }
+
+    final companionByIdxUrl =
+        <String, ({playback_models.SubtitleTrack track, Uri uri})>{};
+    final pairedSubUrls = <String>{};
+    for (final idx in idxCandidates) {
+      final exact = subTracksByStem[idx.stem];
+      if (exact != null) {
+        companionByIdxUrl[idx.track.url.trim()] = exact;
+        pairedSubUrls.add(exact.track.url.trim());
+      } else if (idxCandidates.length == 1 && subTracksByStem.length == 1) {
+        final onlySub = subTracksByStem.values.first;
+        companionByIdxUrl[idx.track.url.trim()] = onlySub;
+        pairedSubUrls.add(onlySub.track.url.trim());
+      }
+    }
+
+    for (final subtitle in _externalSubtitles) {
+      if (_isDisposing || !mounted || openToken != _openMediaToken) return;
+      final subUrl = subtitle.url.trim();
+      if (subUrl.isEmpty ||
+          pairedSubUrls.contains(subUrl) ||
+          !_attachedExternalSubUrlsForOpen.add(subUrl)) {
+        continue;
+      }
+      final uri = Uri.tryParse(subUrl);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+        continue;
+      }
+
+      var proxiedUrl = _externalSubtitleProxyUrls[subUrl];
+      if (proxiedUrl == null) {
+        final mergedHeaders = _mergeExternalSubtitleHeaders(
+          subtitle,
+          uri,
+          streamUri,
+          streamHeaders,
+        );
+        final preferredFileName = _preferredSubtitleFileName(subtitle, uri);
+        final companion = companionByIdxUrl[subUrl];
+        final companionHeaders = companion != null
+            ? _mergeExternalSubtitleHeaders(
+                companion.track,
+                companion.uri,
+                streamUri,
+                streamHeaders,
+              )
+            : const <String, String>{};
+        try {
+          final proxiedUri =
+              await widget.sourceManager.panResolver.registerSubtitleProxy(
+            upstreamUrl: subUrl,
+            headers: mergedHeaders,
+            fileName: preferredFileName,
+            companionSubUrl: companion?.track.url.trim(),
+            companionSubHeaders: companionHeaders,
+          );
+          proxiedUrl = proxiedUri.toString();
+          _externalSubtitleProxyUrls[subUrl] = proxiedUrl;
+          final token = LocalStreamProxy.subtitleTokenFromUrl(proxiedUrl);
+          if (token != null) _externalSubtitleProxyTokens.add(token);
+        } catch (e) {
+          debugPrint('[PlayerPage] registerSubtitleProxy failed: $e');
+          continue;
+        }
+      }
+
+      if (_isDisposing || !mounted || openToken != _openMediaToken) return;
+      final title = subtitle.title.trim().isNotEmpty
+          ? subtitle.title.trim()
+          : '外挂字幕';
+      final lang = subtitle.language.trim().isNotEmpty
+          ? subtitle.language.trim()
+          : SubtitleSupport.inferLanguageFromFileName(title);
+      _externalSubtitleTitlesForOpen.add(title.toLowerCase());
+      try {
+        await platform.command([
+          'sub-add',
+          proxiedUrl,
+          'auto',
+          title,
+          lang.isNotEmpty ? lang : 'auto',
+        ]);
+      } catch (e) {
+        debugPrint('[PlayerPage] sub-add failed for $title: $e');
+      }
+    }
   }
 
   void _switchVodRoute(int nextRouteIndex) {
@@ -2160,6 +2661,11 @@ class _PlayerPageState extends State<PlayerPage> {
             .toList();
     final activeAudio = player?.state.track.audio;
     final activeSub = player?.state.track.subtitle;
+    final effectiveSubId =
+        _userDisabledSubtitles ? 'no' : (_activeSubtitleTrackId ?? activeSub?.id);
+    final isSubOffSelected = effectiveSubId == null ||
+        effectiveSubId == 'no' ||
+        effectiveSubId == 'auto';
 
     _isModalSheetOpen = true;
     try {
@@ -2183,6 +2689,50 @@ class _PlayerPageState extends State<PlayerPage> {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    if (_isNativeEdrActive) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: CupoColors.surfaceElevated,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: CupoColors.gold.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '当前为 Apple 原生 EDR 渲染模式，暂不支持内封与外挂字幕切换。',
+                              style: TextStyle(
+                                color: CupoColors.textPrimary,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            CupoFocusPill(
+                              label: '切至 GPU 校色并启用完整字幕',
+                              selected: true,
+                              autofocus: true,
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surface,
+                              onSelect: () {
+                                if (_isDisposing || !mounted) return;
+                                Navigator.of(ctx).pop();
+                                setState(
+                                  () => _doviPref = DoviEnginePreference.gpuShader,
+                                );
+                                _scheduleDoviSync();
+                                _showHudHint('已切换至 GPU 校色并启用完整字幕');
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 14),
                     const Text(
                       '音轨',
@@ -2210,8 +2760,9 @@ class _PlayerPageState extends State<PlayerPage> {
                             CupoFocusPill(
                               label: _formatAudioTrackLabel(audioTracks[i]),
                               selected: activeAudio?.id == audioTracks[i].id,
-                              autofocus: activeAudio?.id == audioTracks[i].id ||
-                                  (i == 0 && activeAudio == null),
+                              autofocus: !_isNativeEdrActive &&
+                                  (activeAudio?.id == audioTracks[i].id ||
+                                      (i == 0 && activeAudio == null)),
                               fontSize: 12.5,
                               borderRadius: 10,
                               backgroundColor: CupoColors.surfaceElevated,
@@ -2239,30 +2790,34 @@ class _PlayerPageState extends State<PlayerPage> {
                       children: [
                         CupoFocusPill(
                           label: '关闭字幕',
-                          selected: activeSub == null || activeSub.id == 'no',
-                          autofocus: audioTracks.isEmpty &&
-                              (activeSub == null || activeSub.id == 'no'),
+                          selected: isSubOffSelected,
+                          autofocus: !_isNativeEdrActive &&
+                              audioTracks.isEmpty &&
+                              isSubOffSelected,
                           fontSize: 12.5,
                           borderRadius: 10,
                           backgroundColor: CupoColors.surfaceElevated,
                           onSelect: () {
                             if (_isDisposing || !mounted) return;
-                            _player?.setSubtitleTrack(SubtitleTrack.no());
+                            _disableSubtitlesByUser();
                             Navigator.of(ctx).pop();
                           },
                         ),
                         for (final track in subTracks)
                           CupoFocusPill(
                             label: _formatSubtitleTrackLabel(track),
-                            selected: activeSub?.id == track.id,
-                            autofocus: audioTracks.isEmpty &&
-                                activeSub?.id == track.id,
+                            selected: !_userDisabledSubtitles &&
+                                effectiveSubId == track.id,
+                            autofocus: !_isNativeEdrActive &&
+                                audioTracks.isEmpty &&
+                                !_userDisabledSubtitles &&
+                                effectiveSubId == track.id,
                             fontSize: 12.5,
                             borderRadius: 10,
                             backgroundColor: CupoColors.surfaceElevated,
                             onSelect: () {
                               if (_isDisposing || !mounted) return;
-                              _player?.setSubtitleTrack(track);
+                              _selectSubtitleTrackByUser(track);
                               Navigator.of(ctx).pop();
                             },
                           ),
@@ -2862,17 +3417,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               aspectRatio: _videoAspectRatio,
                               fill: Colors.black,
                               subtitleViewConfiguration:
-                                  const SubtitleViewConfiguration(
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 24,
-                                  fontWeight: FontWeight.w600,
-                                  shadows: [
-                                    Shadow(color: Colors.black, blurRadius: 8),
-                                  ],
-                                ),
-                                padding: EdgeInsets.only(bottom: 36),
-                              ),
+                                  _buildSubtitleViewConfiguration(),
                             )
                           : const ColoredBox(color: Colors.black)),
                 ),
@@ -3616,11 +4161,10 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   String _formatSubtitleTrackLabel(SubtitleTrack track) {
-    final parts = <String>[
-      if ((track.title ?? '').trim().isNotEmpty) track.title!.trim(),
-      if ((track.language ?? '').trim().isNotEmpty) track.language!.trim(),
-    ];
-    return parts.isNotEmpty ? parts.join(' · ') : '字幕 ${track.id}';
+    return SubtitleSupport.formatTrackLabel(
+      _describeSubtitleTrack(track),
+      supportsPgsDecoder: _supportsPgsDecoder,
+    );
   }
 }
 

@@ -580,17 +580,43 @@ class CatVodJsEngine {
           if (s is Map) {
             final subUrl = (s['url'] ?? '').toString().trim();
             if (subUrl.isEmpty) continue;
+            final subtitleHeaders = <String, String>{};
+            final rawHeaders = s['headers'] ?? s['header'];
+            if (rawHeaders is Map) {
+              rawHeaders.forEach((key, value) {
+                final k = key.toString().trim();
+                final v = (value ?? '').toString().trim();
+                if (k.isNotEmpty && v.isNotEmpty) subtitleHeaders[k] = v;
+              });
+            }
+            final isHttpSubtitle =
+                subUrl.startsWith('http://') || subUrl.startsWith('https://');
+            if (subtitleHeaders.isEmpty && isHttpSubtitle && headers.isNotEmpty) {
+              subtitleHeaders.addAll(headers);
+            }
             subtitles.add(
               SubtitleTrack(
                 title: (s['name'] ?? s['title'] ?? '外挂字幕').toString().trim(),
                 url: subUrl,
                 language: (s['lang'] ?? s['language'] ?? '').toString().trim(),
+                headers: subtitleHeaders,
               ),
             );
           }
         }
       } else if (rawSubs is String && rawSubs.trim().isNotEmpty) {
-        subtitles.add(SubtitleTrack(title: '外挂字幕', url: rawSubs.trim()));
+        final subUrl = rawSubs.trim();
+        final isHttpSubtitle =
+            subUrl.startsWith('http://') || subUrl.startsWith('https://');
+        subtitles.add(
+          SubtitleTrack(
+            title: '外挂字幕',
+            url: subUrl,
+            headers: isHttpSubtitle && headers.isNotEmpty
+                ? Map<String, String>.from(headers)
+                : const {},
+          ),
+        );
       }
 
       return CatVodPlayResult(

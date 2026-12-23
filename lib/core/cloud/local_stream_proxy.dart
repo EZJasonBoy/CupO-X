@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart' as cupo_http;
+import '../player/subtitle_support.dart';
 
 /// Live telemetry snapshot for a registered [LocalStreamProxy] stream.
 class ProxyStreamStats {
@@ -297,6 +298,7 @@ class LocalStreamProxy {
 
   final Random _random = Random.secure();
   final Map<String, _RegisteredStream> _streams = {};
+  final Map<String, _RegisteredSubtitle> _subtitles = {};
 
   HttpServer? _server;
   Future<HttpServer>? _startFuture;
@@ -1057,6 +1059,123 @@ class LocalStreamProxy {
     );
   }
 
+  static const int _maxSubtitleBytes = 20 * 1024 * 1024;
+
+  static const Set<String> _crossOriginSafeRedirectHeaders = {
+    'user-agent',
+    'accept',
+    'accept-language',
+    'referer',
+  };
+
+  static bool _isSameOrigin(Uri a, Uri b) =>
+      a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+      a.host.toLowerCase() == b.host.toLowerCase() &&
+      a.port == b.port;
+
+  static Map<String, String> _sanitizeSubtitleHeaders(
+    String upstreamUrl,
+    Map<String, String> headers,
+  ) {
+    final isQuarkOrUc = isQuarkOrUcStream(upstreamUrl, headers);
+    return isQuarkOrUc
+        ? <String, String>{
+            for (final e in headers.entries)
+              if (e.key.toLowerCase() != 'origin') e.key: e.value,
+          }
+        : Map<String, String>.from(headers);
+  }
+
+  static String _pickSafeSubtitleFileName(String upstreamUrl, String? fileName) {
+    final candidates = <String>[
+      if (fileName != null && fileName.trim().isNotEmpty) fileName.trim(),
+      ...?Uri.tryParse(upstreamUrl)?.pathSegments.reversed.take(1),
+    ];
+    for (final raw in candidates) {
+      final match = RegExp(
+        r'\.(srt|ass|ssa|vtt|sup|idx|sub|lrc)$',
+        caseSensitive: false,
+      ).firstMatch(raw.trim());
+      if (match != null) {
+        final ext = match.group(1)!.toLowerCase();
+        final base = raw
+            .substring(0, raw.length - ext.length - 1)
+            .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')
+            .replaceAll(RegExp(r'_+'), '_')
+            .replaceAll(RegExp(r'^_+|_+$'), '');
+        final safeBase = base.isEmpty ? 'subtitle' : base;
+        return '$safeBase.$ext';
+      }
+    }
+    return 'subtitle.srt';
+  }
+
+  /// Registers an authenticated external subtitle behind
+  /// `http://127.0.0.1:<port>/sub/<token>/<safeFileName>` so `libmpv` `sub-add`
+  /// works reliably with Cloud Drive Cookie/Referer/UA headers, DoH bypass,
+  /// UTF-16/GBK -> UTF-8 normalization, and binary `.sup`/VobSub passthrough.
+  ///
+  /// For VobSub `.idx` tracks, pass [companionSubUrl] (and optional
+  /// [companionSubHeaders]) so `mpv`'s sibling request for `<base>.sub` under
+  /// the same `/sub/<token>/` directory resolves directly to the paired `.sub`
+  /// binary stream.
+  Future<Uri> registerSubtitle({
+    required String upstreamUrl,
+    Map<String, String> headers = const {},
+    String? fileName,
+    String? companionSubUrl,
+    Map<String, String> companionSubHeaders = const {},
+  }) async {
+    final server = await ensureStarted();
+    final token = _generateToken();
+    final safeName = _pickSafeSubtitleFileName(upstreamUrl, fileName);
+    final effectiveHeaders = _sanitizeSubtitleHeaders(upstreamUrl, headers);
+
+    final companions = <String, _RegisteredSubtitle>{};
+    final trimmedCompanionUrl = companionSubUrl?.trim() ?? '';
+    if (safeName.toLowerCase().endsWith('.idx') &&
+        trimmedCompanionUrl.isNotEmpty) {
+      final companionFileName =
+          '${safeName.substring(0, safeName.length - 4)}.sub';
+      companions[companionFileName.toLowerCase()] = _RegisteredSubtitle(
+        url: trimmedCompanionUrl,
+        headers: _sanitizeSubtitleHeaders(
+          trimmedCompanionUrl,
+          companionSubHeaders,
+        ),
+        fileName: companionFileName,
+        forceBinary: true,
+      );
+    }
+
+    _subtitles[token] = _RegisteredSubtitle(
+      url: upstreamUrl,
+      headers: effectiveHeaders,
+      fileName: safeName,
+      companions: companions,
+    );
+    return Uri(
+      scheme: 'http',
+      host: '127.0.0.1',
+      port: server.port,
+      path: '/sub/$token/$safeName',
+    );
+  }
+
+  static String? subtitleTokenFromUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || (uri.host != '127.0.0.1' && uri.host != 'localhost')) {
+      return null;
+    }
+    final parts = uri.pathSegments;
+    return parts.length == 3 && parts.first == 'sub' ? parts[1] : null;
+  }
+
+  Future<void> unregisterSubtitle(String? token) async {
+    if (token == null || token.isEmpty) return;
+    _subtitles.remove(token);
+  }
+
   /// Ensures the loopback server is listening and wraps an upstream image URL
   /// behind `/img` so `CachedNetworkImage` transparently benefits from
   /// [dohResolver] Fake-IP/WAF bypass and custom Referer headers.
@@ -1144,6 +1263,7 @@ class LocalStreamProxy {
     _disposed = true;
     final entries = _streams.values.toList();
     _streams.clear();
+    _subtitles.clear();
     for (final entry in entries) {
       entry.dispose();
     }
@@ -1193,6 +1313,10 @@ class LocalStreamProxy {
 
     try {
       final segments = request.uri.pathSegments;
+      if (segments.length == 3 && segments[0] == 'sub') {
+        await _handleSubtitleRequest(request, segments[1], segments[2]);
+        return;
+      }
       if (segments.length == 1 && segments[0] == 'img') {
         await _handleImagePassthrough(request);
         return;
@@ -1328,6 +1452,202 @@ class LocalStreamProxy {
         // Client already disconnected.
       }
     }
+  }
+
+  Future<({Uint8List bytes, String contentType})> _fetchSubtitlePayload(
+    _RegisteredSubtitle entry,
+  ) {
+    final cachedBytes = entry.bytes;
+    final cachedCt = entry.contentType;
+    if (cachedBytes != null && cachedCt != null) {
+      return Future.value((bytes: cachedBytes, contentType: cachedCt));
+    }
+    return entry.fetchFuture ??= _doFetchSubtitlePayload(entry).then((result) {
+      entry.bytes = result.bytes;
+      entry.contentType = result.contentType;
+      entry.fetchFuture = null;
+      return result;
+    }).catchError((Object err) {
+      entry.fetchFuture = null;
+      throw err;
+    });
+  }
+
+  Future<({Uint8List bytes, String contentType})> _doFetchSubtitlePayload(
+    _RegisteredSubtitle entry,
+  ) async {
+    final client = _client;
+    if (client == null || _disposed) {
+      throw const _NonRetryableUpstreamException(HttpStatus.serviceUnavailable);
+    }
+
+    final initialUri = Uri.parse(entry.url);
+    var uri = initialUri;
+    var crossedOrigin = false;
+    HttpClientResponse? upstream;
+    for (var hop = 0; hop <= maxRedirects; hop++) {
+      if (hop > 0 && !_isSameOrigin(initialUri, uri)) {
+        crossedOrigin = true;
+      }
+      final req = await client.getUrl(uri);
+      req.followRedirects = false;
+      entry.headers.forEach((key, value) {
+        if (!crossedOrigin ||
+            _crossOriginSafeRedirectHeaders.contains(key.toLowerCase())) {
+          req.headers.set(key, value);
+        }
+      });
+      req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final res = await req.close().timeout(chunkTimeout);
+      if (!_isRedirectStatus(res.statusCode)) {
+        upstream = res;
+        break;
+      }
+      final location = res.headers.value(HttpHeaders.locationHeader);
+      await res.drain<void>();
+      if (location == null || location.trim().isEmpty || hop == maxRedirects) {
+        throw const _NonRetryableUpstreamException(HttpStatus.badGateway);
+      }
+      uri = uri.resolve(location.trim());
+    }
+
+    if (upstream == null) {
+      throw const _NonRetryableUpstreamException(HttpStatus.badGateway);
+    }
+    if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
+      await upstream.drain<void>();
+      throw const _NonRetryableUpstreamException(HttpStatus.badGateway);
+    }
+    if (upstream.contentLength > _maxSubtitleBytes) {
+      await upstream.drain<void>();
+      throw const _NonRetryableUpstreamException(
+        HttpStatus.requestEntityTooLarge,
+      );
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in upstream.timeout(chunkTimeout)) {
+      if (builder.length + chunk.length > _maxSubtitleBytes) {
+        throw const _NonRetryableUpstreamException(
+          HttpStatus.requestEntityTooLarge,
+        );
+      }
+      builder.add(chunk);
+    }
+
+    var rawBytes = builder.takeBytes();
+    final contentEncoding =
+        (upstream.headers.value(HttpHeaders.contentEncodingHeader) ?? '')
+            .toLowerCase();
+    if (contentEncoding.contains('gzip') && rawBytes.isNotEmpty) {
+      final decoded = gzip.decode(rawBytes);
+      if (decoded.length > _maxSubtitleBytes) {
+        throw const _NonRetryableUpstreamException(
+          HttpStatus.requestEntityTooLarge,
+        );
+      }
+      rawBytes = Uint8List.fromList(decoded);
+    }
+
+    if (entry.forceBinary) {
+      if (SubtitleSupport.looksLikeHtmlOrJsonErrorPayload(rawBytes)) {
+        throw const _NonRetryableUpstreamException(HttpStatus.badGateway);
+      }
+      return (bytes: rawBytes, contentType: 'application/octet-stream');
+    }
+
+    final normalized = SubtitleSupport.normalizeExternalSubtitlePayload(
+      fileName: entry.fileName,
+      bytes: rawBytes,
+    );
+    if (!normalized.isBinary &&
+        SubtitleSupport.looksLikeHtmlOrJsonErrorPayload(normalized.bytes)) {
+      throw const _NonRetryableUpstreamException(HttpStatus.badGateway);
+    }
+    return (bytes: normalized.bytes, contentType: normalized.contentType);
+  }
+
+  Future<void> _handleSubtitleRequest(
+    HttpRequest request,
+    String token,
+    String requestedFileName,
+  ) async {
+    final response = request.response;
+    final rootEntry = _subtitles[token];
+    if (rootEntry == null) {
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+      return;
+    }
+    final normalizedRequested = requestedFileName.trim().toLowerCase();
+    final _RegisteredSubtitle? entry;
+    if (normalizedRequested == rootEntry.fileName.toLowerCase()) {
+      entry = rootEntry;
+    } else {
+      entry = rootEntry.companions[normalizedRequested];
+    }
+    if (entry == null) {
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+      return;
+    }
+    final method = request.method.toUpperCase();
+    if (method != 'GET' && method != 'HEAD') {
+      response.statusCode = HttpStatus.methodNotAllowed;
+      response.headers.set(HttpHeaders.allowHeader, 'GET, HEAD');
+      await response.close();
+      return;
+    }
+
+    final ({Uint8List bytes, String contentType}) payload;
+    try {
+      payload = await _fetchSubtitlePayload(entry);
+    } on _NonRetryableUpstreamException catch (e) {
+      response.statusCode = e.statusCode;
+      await response.close();
+      return;
+    } catch (_) {
+      response.statusCode = HttpStatus.badGateway;
+      await response.close();
+      return;
+    }
+
+    final bytes = payload.bytes;
+    response.headers.set(HttpHeaders.contentTypeHeader, payload.contentType);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+
+    final rawRange = request.headers.value(HttpHeaders.rangeHeader);
+    if (rawRange != null && rawRange.trim().isNotEmpty && bytes.isNotEmpty) {
+      final parsed = _parseByteRange(rawRange, bytes.length);
+      if (parsed == null) {
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes */${bytes.length}',
+        );
+        await response.close();
+        return;
+      }
+      final length = parsed.end - parsed.start + 1;
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes ${parsed.start}-${parsed.end}/${bytes.length}',
+      );
+      response.headers.contentLength = length;
+      if (method == 'GET') {
+        response.add(Uint8List.sublistView(bytes, parsed.start, parsed.end + 1));
+      }
+      await response.close();
+      return;
+    }
+
+    response.statusCode = HttpStatus.ok;
+    response.headers.contentLength = bytes.length;
+    if (method == 'GET' && bytes.isNotEmpty) {
+      response.add(bytes);
+    }
+    await response.close();
   }
 
   // ---------------------------------------------------------------------------
@@ -2871,6 +3191,25 @@ class _DoviProbe {
     if (_left.length > 64) _left.remove(_left.keys.first);
     if (_right.length > 64) _right.remove(_right.keys.first);
   }
+}
+
+class _RegisteredSubtitle {
+  _RegisteredSubtitle({
+    required this.url,
+    required this.headers,
+    required this.fileName,
+    this.forceBinary = false,
+    this.companions = const {},
+  });
+
+  final String url;
+  final Map<String, String> headers;
+  final String fileName;
+  final bool forceBinary;
+  final Map<String, _RegisteredSubtitle> companions;
+  Uint8List? bytes;
+  String? contentType;
+  Future<({Uint8List bytes, String contentType})>? fetchFuture;
 }
 
 class _RegisteredStream {

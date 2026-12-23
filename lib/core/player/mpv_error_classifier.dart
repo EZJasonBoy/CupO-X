@@ -36,6 +36,8 @@ abstract final class MpvNativeConfig {
     'video-aspect-override': aspectOverride,
     'keepaspect': keepAspect,
     'panscan': panscan,
+    'sub-codepage': 'auto',
+    'slang': 'zh,chi,zho,chs,zh-CN,zh-Hans,cht,zh-TW,zh-Hant,en,eng',
   };
 
   static Future<void> applyProperties(
@@ -204,8 +206,17 @@ class MpvErrorClassifier {
     'error',
   ];
 
-  /// Returns `true` when [rawError] is a known non-fatal hardware-decoding
-  /// probe/fallback log from `libmpv` / FFmpeg.
+  static const List<String> _nonFatalSubtitlePhrases = [
+    'could not find subtitle decoder',
+    'could not initialize subtitle decoder',
+    'failed to initialize subtitle decoder',
+    'error loading subtitle',
+    'failed to open subtitle',
+    'subtitle decoder',
+  ];
+
+  /// Returns `true` when [rawError] is a known non-fatal hardware-decoding or
+  /// subtitle-decoder probe/fallback log from `libmpv` / FFmpeg.
   ///
   /// Returns `false` for empty strings and all real fatal playback/network/
   /// format/container errors.
@@ -218,8 +229,14 @@ class MpvErrorClassifier {
         _mediaFileOpenPattern.hasMatch(text)) {
       return false;
     }
+    final isSubtitleLoadWarning = text.contains('error loading subtitle');
     for (final guard in _fatalErrorGuards) {
+      if (isSubtitleLoadWarning && guard == 'error loading') continue;
       if (text.contains(guard)) return false;
+    }
+
+    for (final phrase in _nonFatalSubtitlePhrases) {
+      if (text.contains(phrase)) return true;
     }
 
     // Direct matches for well-known FFmpeg/mpv hwdec probing & fallback logs.

@@ -4,9 +4,10 @@ import 'dart:typed_data';
 
 import 'gbk_table_data.dart';
 
-/// Pure-Dart smart text decoder supporting UTF-8 (with optional BOM) and
-/// automatic fallback to full GBK / GB2312 / GB18030 2-byte decoding for
-/// domestic Chinese M3U / TXT live playlists and TVBox files.
+/// Pure-Dart smart text decoder supporting UTF-16 (LE/BE BOM), UTF-8 (with
+/// optional BOM), and automatic fallback to full GBK / GB2312 / GB18030 2-byte
+/// decoding for domestic Chinese M3U / TXT live playlists, TVBox files, and
+/// external subtitle files.
 abstract final class CupoTextDecoder {
   static const int _entryCount = (0xFE - 0x81 + 1) * 190; // 126 * 190 = 23,940
   static Uint16List? _cachedTable;
@@ -27,12 +28,20 @@ abstract final class CupoTextDecoder {
   }
 
   /// Decodes [bytes] cleanly:
-  /// 1. Strips UTF-8 BOM (`EF BB BF`) if present.
-  /// 2. Attempts strict UTF-8 decoding first (`allowMalformed: false`).
-  /// 3. On `FormatException`, decodes using the full GBK / GB2312 / GB18030
-  ///    lookup table so Chinese channel & group names never turn into ``.
+  /// 1. Detects UTF-16 LE BOM (`FF FE`) and UTF-16 BE BOM (`FE FF`).
+  /// 2. Strips UTF-8 BOM (`EF BB BF`) if present.
+  /// 3. Attempts strict UTF-8 decoding first (`allowMalformed: false`).
+  /// 4. On `FormatException`, decodes using the full GBK / GB2312 / GB18030
+  ///    lookup table so Chinese channel & subtitle text never turns into ``.
   static String decodeBytes(List<int> bytes) {
     if (bytes.isEmpty) return '';
+
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      return _decodeUtf16(bytes, offset: 2, littleEndian: true);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      return _decodeUtf16(bytes, offset: 2, littleEndian: false);
+    }
 
     var slice = bytes;
     if (slice.length >= 3 &&
@@ -47,6 +56,46 @@ abstract final class CupoTextDecoder {
     } on FormatException {
       return decodeGbk(slice);
     }
+  }
+
+  static String _decodeUtf16(
+    List<int> bytes, {
+    required int offset,
+    required bool littleEndian,
+  }) {
+    final available = bytes.length - offset;
+    if (available < 2) return '';
+    final unitCount = available ~/ 2;
+    final units = Uint16List(unitCount);
+    for (var i = 0; i < unitCount; i++) {
+      final b0 = bytes[offset + i * 2] & 0xFF;
+      final b1 = bytes[offset + i * 2 + 1] & 0xFF;
+      units[i] = littleEndian ? (b0 | (b1 << 8)) : ((b0 << 8) | b1);
+    }
+
+    // Sanitize unpaired surrogates while preserving valid UTF-16 surrogate pairs.
+    final sb = StringBuffer();
+    for (var i = 0; i < units.length; i++) {
+      final u = units[i];
+      if (u >= 0xD800 && u <= 0xDBFF) {
+        if (i + 1 < units.length) {
+          final low = units[i + 1];
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            final codePoint =
+                0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00);
+            sb.writeCharCode(codePoint);
+            i++;
+            continue;
+          }
+        }
+        sb.writeCharCode(0xFFFD);
+      } else if (u >= 0xDC00 && u <= 0xDFFF) {
+        sb.writeCharCode(0xFFFD);
+      } else {
+        sb.writeCharCode(u);
+      }
+    }
+    return sb.toString();
   }
 
   /// Explicitly decodes GBK / GB2312 / GB18030 byte streams into UTF-16 Dart

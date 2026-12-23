@@ -6,6 +6,35 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('MpvErrorClassifier.isNonFatalHardwareDecodeNoise', () {
+    test('filters subtitle decoder warnings without swallowing stream errors', () {
+      const nonFatalSubWarnings = [
+        'Could not find subtitle decoder for hdmv_pgs_subtitle',
+        'Could not initialize subtitle decoder pgssub',
+        'Failed to initialize subtitle decoder.',
+        'Error loading subtitle file',
+      ];
+      for (final sample in nonFatalSubWarnings) {
+        expect(
+          MpvErrorClassifier.isNonFatalHardwareDecodeNoise(sample),
+          isTrue,
+          reason: 'Expected non-fatal subtitle warning to be filtered: $sample',
+        );
+      }
+
+      const fatalSubErrors = [
+        'HTTP error 403: could not find subtitle decoder',
+        'Server returned 404 Not Found while error loading subtitle',
+        'Error loading https://cdn.example.com/movie.mkv',
+        'Error loading file',
+      ];
+      for (final sample in fatalSubErrors) {
+        expect(
+          MpvErrorClassifier.isNonFatalHardwareDecodeNoise(sample),
+          isFalse,
+          reason: 'Expected real fatal error NOT to be filtered: $sample',
+        );
+      }
+    });
     test('detects Windows 4K/HDR AVHWDeviceContext & related FFmpeg probes', () {
       const samples = [
         'Failed to allocate AVHWDeviceContext.',
@@ -390,6 +419,8 @@ void main() {
                 'video-aspect-override': spec.mpvAspectOverride,
                 'keepaspect': spec.mpvKeepAspect,
                 'panscan': spec.mpvPanscan,
+                'sub-codepage': 'auto',
+                'slang': 'zh,chi,zho,chs,zh-CN,zh-Hans,cht,zh-TW,zh-Hant,en,eng',
               };
               expect(properties, expected, reason: 'hwdec=$hardware aspect=${spec.id}');
               expect(properties.keys, orderedEquals(expected.keys));
@@ -445,8 +476,8 @@ void main() {
     });
   });
 
-  test('app version metadata matches 1.0.31+32 release bump', () {
-    expect(kAppVersion, '1.0.31');
-    expect(kAppBuildNumber, 32);
+  test('app version metadata matches 1.0.32+33 release bump', () {
+    expect(kAppVersion, '1.0.32');
+    expect(kAppBuildNumber, 33);
   });
 }

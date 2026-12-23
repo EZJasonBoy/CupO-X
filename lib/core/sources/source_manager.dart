@@ -1008,7 +1008,7 @@ class SourceManager extends ChangeNotifier {
         fallbackPasscode: episode.passcode,
       );
       if (resolvedPan != null) {
-        return _panResolver.resolvePlayableStream(
+        final panStream = await _panResolver.resolvePlayableStream(
           PlayEpisode(
             name: episode.name,
             url: resolvedPan.canonicalUrl,
@@ -1018,6 +1018,15 @@ class SourceManager extends ChangeNotifier {
             playFlag: effectiveFlag,
           ),
         );
+        if (playRes.subtitles.isEmpty) return panStream;
+        final mergedSubtitles = <SubtitleTrack>[...panStream.subtitles];
+        final seenUrls = mergedSubtitles.map((s) => s.url).toSet();
+        for (final sub in playRes.subtitles) {
+          if (sub.url.isNotEmpty && seenUrls.add(sub.url)) {
+            mergedSubtitles.add(sub);
+          }
+        }
+        return panStream.copyWith(subtitles: mergedSubtitles);
       }
       if (playRes.url.isNotEmpty) {
         final directCloudStream = isCloudDriveDirectStreamUrl(playRes.url);

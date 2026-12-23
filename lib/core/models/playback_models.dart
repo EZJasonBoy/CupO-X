@@ -5,23 +5,33 @@ class SubtitleTrack {
     required this.title,
     required this.url,
     this.language = '',
+    this.headers = const {},
   });
 
   final String title;
   final String url;
   final String language;
+  final Map<String, String> headers;
 
   Map<String, dynamic> toJson() => {
         'title': title,
         'url': url,
         'language': language,
+        if (headers.isNotEmpty) 'headers': headers,
       };
 
   factory SubtitleTrack.fromJson(Map<String, dynamic> json) {
+    final headers = <String, String>{};
+    if (json['headers'] is Map) {
+      (json['headers'] as Map).forEach((key, value) {
+        headers[key.toString()] = (value ?? '').toString();
+      });
+    }
     return SubtitleTrack(
       title: (json['title'] ?? '').toString(),
       url: (json['url'] ?? '').toString(),
       language: (json['language'] ?? '').toString(),
+      headers: headers,
     );
   }
 }

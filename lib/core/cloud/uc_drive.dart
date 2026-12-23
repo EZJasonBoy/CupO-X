@@ -1,8 +1,10 @@
 import 'dart:math';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../models/playback_models.dart';
+import '../player/subtitle_support.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 import 'quark_drive.dart';
@@ -206,25 +208,48 @@ class UcDriveEngine {
     return stoken;
   }
 
+  final Map<String, List<CloudShareFile>> _recentShareSubtitles = {};
+
+  Future<({List<CloudShareFile> videos, List<CloudShareFile> subtitles})>
+      listShareMedia(
+    String pwdId,
+    String stoken, {
+    String cookie = '',
+  }) async {
+    final key = '$pwdId\n$stoken';
+    _recentShareSubtitles.remove(key);
+    final videos = await listShareVideos(pwdId, stoken, cookie: cookie);
+    final subtitles =
+        _recentShareSubtitles.remove(key) ?? const <CloudShareFile>[];
+    return (videos: videos, subtitles: subtitles);
+  }
+
   Future<List<CloudShareFile>> listShareVideos(
     String pwdId,
     String stoken, {
     String cookie = '',
   }) async {
     final videos = <CloudShareFile>[];
+    final subtitles = <CloudShareFile>[];
     final visitedFids = <String>{};
     await _listShareDirRecursive(
       pwdId: pwdId,
       stoken: stoken,
       pdirFid: '0',
+      dirPath: '',
       cookie: cookie,
       depth: 0,
       visitedFids: visitedFids,
       out: videos,
+      subtitlesOut: subtitles,
     );
     videos.sort(
       (a, b) => TitleCleaner.naturalEpisodeCompare(a.fileName, b.fileName),
     );
+    if (_recentShareSubtitles.length >= 16) {
+      _recentShareSubtitles.remove(_recentShareSubtitles.keys.first);
+    }
+    _recentShareSubtitles['$pwdId\n$stoken'] = subtitles;
     return videos;
   }
 
@@ -232,10 +257,12 @@ class UcDriveEngine {
     required String pwdId,
     required String stoken,
     required String pdirFid,
+    required String dirPath,
     required String cookie,
     required int depth,
     required Set<String> visitedFids,
     required List<CloudShareFile> out,
+    required List<CloudShareFile> subtitlesOut,
   }) async {
     if (depth > _maxDirDepth || visitedFids.length >= _maxVisitedDirs) return;
     if (!visitedFids.add(pdirFid)) return;
@@ -262,7 +289,7 @@ class UcDriveEngine {
       final list = data['list'];
       if (list is! List || list.isEmpty) break;
 
-      final subDirs = <String>[];
+      final subDirs = <({String fid, String path})>[];
       for (final item in list) {
         if (item is! Map) continue;
         final fid = (item['fid'] ?? '').toString().trim();
@@ -273,7 +300,8 @@ class UcDriveEngine {
         if (fid.isEmpty) continue;
 
         if (isDir) {
-          subDirs.add(fid);
+          final nextPath = dirPath.isEmpty ? fileName : '$dirPath/$fileName';
+          subDirs.add((fid: fid, path: nextPath));
         } else if (QuarkDriveEngine.isVideoFileName(fileName)) {
           out.add(
             CloudShareFile(
@@ -281,21 +309,34 @@ class UcDriveEngine {
               fileName: fileName,
               shareFidToken: token,
               size: size,
+              parentDir: dirPath,
+            ),
+          );
+        } else if (SubtitleSupport.isSubtitleFileName(fileName)) {
+          subtitlesOut.add(
+            CloudShareFile(
+              fid: fid,
+              fileName: fileName,
+              shareFidToken: token,
+              size: size,
+              parentDir: dirPath,
             ),
           );
         }
       }
 
-      for (final dirFid in subDirs) {
+      for (final subDir in subDirs) {
         if (visitedFids.length >= _maxVisitedDirs) break;
         await _listShareDirRecursive(
           pwdId: pwdId,
           stoken: stoken,
-          pdirFid: dirFid,
+          pdirFid: subDir.fid,
+          dirPath: subDir.path,
           cookie: cookie,
           depth: depth + 1,
           visitedFids: visitedFids,
           out: out,
+          subtitlesOut: subtitlesOut,
         );
       }
 
@@ -321,6 +362,7 @@ class UcDriveEngine {
     required String fileName,
     required String cookie,
     String stoken = '',
+    List<CloudShareFile> siblingSubtitles = const [],
     Future<void> Function(String updatedCookie)? onCookieUpdated,
   }) async {
     var activeCookie = cookie.trim();
@@ -432,17 +474,264 @@ class UcDriveEngine {
       isVip: isVip,
     );
 
+    final resolvedSubtitles = siblingSubtitles.isEmpty
+        ? const <SubtitleTrack>[]
+        : await _resolveSiblingSubtitles(
+            pwdId: pwdId,
+            stoken: effectiveStoken,
+            tempDirFid: tempDirFid,
+            siblingSubtitles: siblingSubtitles,
+            cookie: activeCookie,
+            onSetCookies: absorbSetCookies,
+          );
+
     try {
       return QuarkDriveEngine.buildDualChannelStream(
         title: fileName,
         isVip: isVip,
         direct: direct,
         transcodedVariants: transcodedVariants,
+        subtitles: resolvedSubtitles,
         emptyErrorMessage: 'UC 网盘未能获取有效直链，请检查 Cookie 是否过期',
       );
     } on QuarkDriveException catch (e) {
       throw UcDriveException(e.message);
     }
+  }
+
+  Future<List<SubtitleTrack>> _resolveSiblingSubtitles({
+    required String pwdId,
+    required String stoken,
+    required String tempDirFid,
+    required List<CloudShareFile> siblingSubtitles,
+    required String cookie,
+    required Future<void> Function(List<String>? setCookies) onSetCookies,
+  }) async {
+    if (siblingSubtitles.isEmpty) return const [];
+    try {
+      var activeCookie = cookie;
+      final existingByName = await _listTempDirFileMap(tempDirFid, activeCookie);
+
+      final savedByName = <String, String>{};
+      final missing = <CloudShareFile>[];
+      for (final sub in siblingSubtitles.take(6)) {
+        final key = sub.fileName.trim().toLowerCase();
+        if (key.isEmpty) continue;
+        final existingFid = existingByName[key];
+        if (existingFid != null && existingFid.isNotEmpty) {
+          savedByName[key] = existingFid;
+        } else if (sub.fid.trim().isNotEmpty &&
+            sub.shareFidToken.trim().isNotEmpty) {
+          missing.add(sub);
+        }
+      }
+
+      if (missing.isNotEmpty && stoken.trim().isNotEmpty) {
+        final newlySavedFids = await _saveShareFilesBatchToTemp(
+          pwdId: pwdId,
+          stoken: stoken,
+          files: missing,
+          toPdirFid: tempDirFid,
+          cookie: activeCookie,
+          onSetCookies: (setCookies) async {
+            await onSetCookies(setCookies);
+            final merged = HttpClient.mergeSetCookieHeaders(
+              setCookies,
+              existingCookie: activeCookie,
+            );
+            if (merged.isNotEmpty) activeCookie = merged;
+          },
+        );
+        if (newlySavedFids.length == missing.length) {
+          for (var i = 0; i < missing.length; i++) {
+            final key = missing[i].fileName.trim().toLowerCase();
+            if (newlySavedFids[i].isNotEmpty) {
+              savedByName[key] = newlySavedFids[i];
+            }
+          }
+        } else {
+          final refreshed = await _listTempDirFileMap(tempDirFid, activeCookie);
+          for (final sub in missing) {
+            final key = sub.fileName.trim().toLowerCase();
+            final fid = refreshed[key];
+            if (fid != null && fid.isNotEmpty) {
+              savedByName[key] = fid;
+            }
+          }
+        }
+      }
+
+      final orderedSubs = <({CloudShareFile sub, String savedFid})>[];
+      for (final sub in siblingSubtitles.take(6)) {
+        final savedFid = savedByName[sub.fileName.trim().toLowerCase()];
+        if (savedFid != null && savedFid.isNotEmpty) {
+          orderedSubs.add((sub: sub, savedFid: savedFid));
+        }
+      }
+      if (orderedSubs.isEmpty) return const [];
+
+      const endpoints = [
+        'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=&entry=ft',
+        'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=',
+        'https://pc-api.uc.cn/1/clouddrive/file/v2/download?pr=UCBrowser&fr=pc&uc_param_str=',
+      ];
+
+      for (final endpoint in endpoints) {
+        try {
+          final res = await _http.postResponse(
+            endpoint,
+            headers: playbackHeadersFor(activeCookie),
+            data: {
+              'fids': orderedSubs.map((e) => e.savedFid).toList(),
+            },
+          );
+          await onSetCookies(res.headers['set-cookie']);
+          final mergedCookie = HttpClient.mergeSetCookieHeaders(
+            res.headers['set-cookie'],
+            existingCookie: activeCookie,
+          );
+          final json = HttpClient.decodeLenientJson(res.data ?? '');
+          if (json is! Map || json['data'] is! List) continue;
+
+          final urlByFid = <String, String>{};
+          final urlByName = <String, String>{};
+          final rawList = json['data'] as List;
+          for (var i = 0; i < rawList.length; i++) {
+            final item = rawList[i];
+            if (item is! Map) continue;
+            final dlUrl = (item['download_url'] ?? '').toString().trim();
+            if (dlUrl.isEmpty) continue;
+            final itemFid = (item['fid'] ?? '').toString().trim();
+            final itemName =
+                (item['file_name'] ?? '').toString().trim().toLowerCase();
+            if (itemFid.isNotEmpty) urlByFid[itemFid] = dlUrl;
+            if (itemName.isNotEmpty) urlByName[itemName] = dlUrl;
+            if (itemFid.isEmpty && i < orderedSubs.length) {
+              urlByFid[orderedSubs[i].savedFid] = dlUrl;
+            }
+          }
+
+          final headers = playbackHeadersFor(
+            mergedCookie.isNotEmpty ? mergedCookie : activeCookie,
+          );
+          final tracks = <SubtitleTrack>[];
+          for (final entry in orderedSubs) {
+            final dlUrl = urlByFid[entry.savedFid] ??
+                urlByName[entry.sub.fileName.trim().toLowerCase()];
+            if (dlUrl == null || dlUrl.isEmpty) continue;
+            tracks.add(
+              SubtitleTrack(
+                title: entry.sub.fileName,
+                url: dlUrl,
+                language: SubtitleSupport.inferLanguageFromFileName(
+                  entry.sub.fileName,
+                ),
+                headers: headers,
+              ),
+            );
+          }
+          if (tracks.isNotEmpty) return tracks;
+        } catch (e) {
+          debugPrint('[UcDrive] subtitle download endpoint failed: $e');
+        }
+      }
+      return const [];
+    } catch (e) {
+      debugPrint('[UcDrive] sibling subtitle resolution failed: $e');
+      return const [];
+    }
+  }
+
+  Future<Map<String, String>> _listTempDirFileMap(
+    String dirFid,
+    String cookie,
+  ) async {
+    final map = <String, String>{};
+    try {
+      final listJson = await _http.getJson(
+        'https://pc-api.uc.cn/1/clouddrive/file/sort'
+        '?pr=UCBrowser&fr=pc&pdir_fid=${Uri.encodeQueryComponent(dirFid)}'
+        '&_page=1&_size=100&_sort=updated_at:desc',
+        headers: playbackHeadersFor(cookie),
+      );
+      if (listJson is Map && listJson['data'] is Map) {
+        final list = (listJson['data'] as Map)['list'];
+        if (list is List) {
+          for (final item in list) {
+            if (item is Map && item['dir'] != true) {
+              final name =
+                  (item['file_name'] ?? '').toString().trim().toLowerCase();
+              final fid = (item['fid'] ?? '').toString().trim();
+              if (name.isNotEmpty && fid.isNotEmpty) {
+                map.putIfAbsent(name, () => fid);
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('[UcDrive] temp dir subtitle lookup failed: $e');
+    }
+    return map;
+  }
+
+  Future<List<String>> _saveShareFilesBatchToTemp({
+    required String pwdId,
+    required String stoken,
+    required List<CloudShareFile> files,
+    required String toPdirFid,
+    required String cookie,
+    Future<void> Function(List<String>? setCookies)? onSetCookies,
+  }) async {
+    if (files.isEmpty) return const [];
+    final headers = playbackHeadersFor(cookie);
+    final saveRes = await _http.postResponse(
+      'https://pc-api.uc.cn/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc&uc_param_str=',
+      headers: headers,
+      data: {
+        'fid_list': files.map((f) => f.fid).toList(),
+        'fid_token_list': files.map((f) => f.shareFidToken).toList(),
+        'to_pdir_fid': toPdirFid,
+        'pwd_id': pwdId,
+        'stoken': stoken,
+        'pdir_fid': '0',
+        'scene': 'link',
+      },
+    );
+    if (onSetCookies != null) {
+      await onSetCookies(saveRes.headers['set-cookie']);
+    }
+    final saveJson = HttpClient.decodeLenientJson(saveRes.data ?? '');
+    if (saveJson is! Map) return const [];
+    final taskId = _readNestedString(saveJson, ['data', 'task_id']);
+    if (taskId.isEmpty) return const [];
+
+    for (var retry = 0; retry < 10; retry++) {
+      if (retry > 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+      final taskJson = await _http.getJson(
+        'https://pc-api.uc.cn/1/clouddrive/task'
+        '?pr=UCBrowser&fr=pc&task_id=${Uri.encodeQueryComponent(taskId)}'
+        '&retry_index=$retry',
+        headers: headers,
+      );
+      if (taskJson is! Map || taskJson['data'] is! Map) continue;
+      final data = taskJson['data'] as Map;
+      final status = _toInt(data['status']);
+      if (status == 2) {
+        final saveAs = data['save_as'];
+        if (saveAs is Map && saveAs['save_as_top_fids'] is List) {
+          return (saveAs['save_as_top_fids'] as List)
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList();
+        }
+        return const [];
+      }
+      if (status == 3) return const [];
+    }
+    return const [];
   }
 
   static CloudShareFile? _matchShareFile(

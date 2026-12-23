@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
 import '../models/vod_item.dart';
+import '../player/subtitle_support.dart';
 import '../storage/storage_service.dart';
 import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
@@ -266,23 +267,55 @@ class PanResolver {
       );
       if (res.files.isEmpty) return [shareEpisode];
       final metaToken = '${res.shareId}|${res.uk}|${res.sekey}';
-      return res.files
+      final dirCounts = <String, int>{};
+      for (final f in res.files) {
+        final dir = SubtitleSupport.parentDirOfPath(f.path);
+        dirCounts[dir] = (dirCounts[dir] ?? 0) + 1;
+      }
+      final subCandidates = res.subtitles
           .map(
-            (f) => PlayEpisode(
-              name: _stripVideoExtension(f.fileName),
-              url: parsed.canonicalUrl,
-              passcode: parsed.passcode,
-              panProvider: parsed.provider.id,
-              panFid: f.fsId,
-              panFileToken: res.shareCookie,
-              panFileName: f.fileName,
-              panStoken: metaToken,
+            (s) => ShareSubtitleCandidate(
+              fid: s.fsId,
+              fileName: s.fileName,
+              parentDir: SubtitleSupport.parentDirOfPath(s.path),
+              path: s.path,
+              size: s.size,
             ),
           )
           .toList();
+      return res.files.map((f) {
+        final videoDir = SubtitleSupport.parentDirOfPath(f.path);
+        final matchedSubs = SubtitleSupport.matchSiblingSubtitles(
+          videoFileName: f.fileName,
+          videoParentDir: videoDir,
+          totalVideoCountInDir: dirCounts[videoDir] ?? 1,
+          totalVideoCountInShare: res.files.length,
+          subtitles: subCandidates,
+        );
+        return PlayEpisode(
+          name: _stripVideoExtension(f.fileName),
+          url: parsed.canonicalUrl,
+          passcode: parsed.passcode,
+          panProvider: parsed.provider.id,
+          panFid: f.fsId,
+          panFileToken: res.shareCookie,
+          panFileName: f.fileName,
+          panStoken: metaToken,
+          panSubtitles: matchedSubs
+              .map(
+                (s) => PanSubtitleRef(
+                  fid: s.fid,
+                  fileName: s.fileName,
+                  path: s.path,
+                ),
+              )
+              .toList(),
+        );
+      }).toList();
     }
 
     final List<CloudShareFile> files;
+    final List<CloudShareFile> shareSubtitles;
     final String stoken;
     if (parsed.provider == PanProvider.quark) {
       final cookie = storage.quarkCookie;
@@ -291,11 +324,13 @@ class PanResolver {
         passcode: parsed.passcode,
         cookie: cookie,
       );
-      files = await quark.listShareVideos(
+      final media = await quark.listShareMedia(
         parsed.pwdId,
         stoken,
         cookie: cookie,
       );
+      files = media.videos;
+      shareSubtitles = media.subtitles;
     } else {
       final cookie = storage.ucCookie;
       stoken = await uc.getShareStoken(
@@ -303,29 +338,64 @@ class PanResolver {
         passcode: parsed.passcode,
         cookie: cookie,
       );
-      files = await uc.listShareVideos(
+      final media = await uc.listShareMedia(
         parsed.pwdId,
         stoken,
         cookie: cookie,
       );
+      files = media.videos;
+      shareSubtitles = media.subtitles;
     }
 
     if (files.isEmpty) return [shareEpisode];
 
-    return files
+    final dirCounts = <String, int>{};
+    for (final f in files) {
+      final dir = f.parentDir.trim().toLowerCase();
+      dirCounts[dir] = (dirCounts[dir] ?? 0) + 1;
+    }
+    final subCandidates = shareSubtitles
         .map(
-          (f) => PlayEpisode(
-            name: _stripVideoExtension(f.fileName),
-            url: parsed.canonicalUrl,
-            passcode: parsed.passcode,
-            panProvider: parsed.provider.id,
-            panFid: f.fid,
-            panFileToken: f.shareFidToken,
-            panFileName: f.fileName,
-            panStoken: stoken,
+          (s) => ShareSubtitleCandidate(
+            fid: s.fid,
+            fileName: s.fileName,
+            parentDir: s.parentDir,
+            shareFidToken: s.shareFidToken,
+            size: s.size,
           ),
         )
         .toList();
+
+    return files.map((f) {
+      final dirKey = f.parentDir.trim().toLowerCase();
+      final matchedSubs = SubtitleSupport.matchSiblingSubtitles(
+        videoFileName: f.fileName,
+        videoParentDir: f.parentDir,
+        totalVideoCountInDir: dirCounts[dirKey] ?? 1,
+        totalVideoCountInShare: files.length,
+        subtitles: subCandidates,
+      );
+      return PlayEpisode(
+        name: _stripVideoExtension(f.fileName),
+        url: parsed.canonicalUrl,
+        passcode: parsed.passcode,
+        panProvider: parsed.provider.id,
+        panFid: f.fid,
+        panFileToken: f.shareFidToken,
+        panFileName: f.fileName,
+        panStoken: stoken,
+        panSubtitles: matchedSubs
+            .map(
+              (s) => PanSubtitleRef(
+                fid: s.fid,
+                fileName: s.fileName,
+                shareFidToken: s.shareFidToken,
+                path: s.path,
+              ),
+            )
+            .toList(),
+      );
+    }).toList();
   }
 
   /// Resolves any [PlayEpisode] into a [PlayableStream] ready for `media_kit`.
@@ -361,7 +431,28 @@ class PanResolver {
         : targetEpisode.name;
 
     if (parsed.provider == PanProvider.quark) {
-      return quark.resolveDirectStream(
+      final siblingSubtitles = targetEpisode.panSubtitles
+          .map(
+            (s) => CloudShareFile(
+              fid: s.fid,
+              fileName: s.fileName,
+              shareFidToken: s.shareFidToken,
+            ),
+          )
+          .toList();
+      if (siblingSubtitles.isEmpty) {
+        return quark.resolveDirectStream(
+          pwdId: parsed.pwdId,
+          passcode: parsed.passcode,
+          fid: targetEpisode.panFid,
+          shareFidToken: targetEpisode.panFileToken,
+          fileName: targetFileName,
+          cookie: cookie,
+          stoken: targetEpisode.panStoken,
+          onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
+        );
+      }
+      return quark.resolveDirectStreamWithSubtitles(
         pwdId: parsed.pwdId,
         passcode: parsed.passcode,
         fid: targetEpisode.panFid,
@@ -369,6 +460,7 @@ class PanResolver {
         fileName: targetFileName,
         cookie: cookie,
         stoken: targetEpisode.panStoken,
+        siblingSubtitles: siblingSubtitles,
         onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
       );
     }
@@ -378,6 +470,15 @@ class PanResolver {
       final shareId = parts.isNotEmpty ? parts[0] : '';
       final uk = parts.length > 1 ? parts[1] : '';
       final sekey = parts.length > 2 ? parts.sublist(2).join('|') : '';
+      final siblingSubtitles = targetEpisode.panSubtitles
+          .map(
+            (s) => BaiduShareFile(
+              fsId: s.fid,
+              fileName: s.fileName,
+              path: s.path,
+            ),
+          )
+          .toList();
       return baidu.resolveDirectStream(
         surl: parsed.pwdId,
         passcode: parsed.passcode,
@@ -389,10 +490,20 @@ class PanResolver {
         seriesTitle: targetEpisode.name,
         initialShareCookie: targetEpisode.panFileToken,
         initialSekey: sekey,
+        siblingSubtitles: siblingSubtitles,
         onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
       );
     }
 
+    final ucSiblingSubtitles = targetEpisode.panSubtitles
+        .map(
+          (s) => CloudShareFile(
+            fid: s.fid,
+            fileName: s.fileName,
+            shareFidToken: s.shareFidToken,
+          ),
+        )
+        .toList();
     return uc.resolveDirectStream(
       pwdId: parsed.pwdId,
       passcode: parsed.passcode,
@@ -401,6 +512,7 @@ class PanResolver {
       fileName: targetFileName,
       cookie: cookie,
       stoken: targetEpisode.panStoken,
+      siblingSubtitles: ucSiblingSubtitles,
       onCookieUpdated: (updated) => storage.setUcCookie(updated),
     );
   }
@@ -466,6 +578,23 @@ class PanResolver {
   }
 
   Future<void> releaseProxyStream(String? token) => streamProxy.unregister(token);
+
+  Future<Uri> registerSubtitleProxy({
+    required String upstreamUrl,
+    Map<String, String> headers = const {},
+    String? fileName,
+    String? companionSubUrl,
+    Map<String, String> companionSubHeaders = const {},
+  }) =>
+      streamProxy.registerSubtitle(
+        upstreamUrl: upstreamUrl,
+        headers: headers,
+        fileName: fileName,
+        companionSubUrl: companionSubUrl,
+        companionSubHeaders: companionSubHeaders,
+      );
+
+  Future<void> unregisterSubtitleProxy(String? token) => streamProxy.unregisterSubtitle(token);
 
   Future<ProxyStreamStats> probeProxyStats(String? token) =>
       streamProxy.probeStream(token);

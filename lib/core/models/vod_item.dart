@@ -1,3 +1,31 @@
+class PanSubtitleRef {
+  const PanSubtitleRef({
+    this.fid = '',
+    required this.fileName,
+    this.shareFidToken = '',
+    this.path = '',
+  });
+
+  final String fid;
+  final String fileName;
+  final String shareFidToken;
+  final String path;
+
+  Map<String, dynamic> toJson() => {
+        'fid': fid,
+        'fileName': fileName,
+        'shareFidToken': shareFidToken,
+        'path': path,
+      };
+
+  factory PanSubtitleRef.fromJson(Map<String, dynamic> json) => PanSubtitleRef(
+        fid: (json['fid'] ?? '').toString(),
+        fileName: (json['fileName'] ?? '').toString(),
+        shareFidToken: (json['shareFidToken'] ?? '').toString(),
+        path: (json['path'] ?? '').toString(),
+      );
+}
+
 class PlayEpisode {
   const PlayEpisode({
     required this.name,
@@ -10,6 +38,7 @@ class PlayEpisode {
     this.panStoken = '',
     this.siteKey = '',
     this.playFlag = '',
+    this.panSubtitles = const [],
   });
 
   final String name;
@@ -36,6 +65,7 @@ class PlayEpisode {
 
   /// Optional originating route / play flag (passed as `flag` to spider `play()`).
   final String playFlag;
+  final List<PanSubtitleRef> panSubtitles;
 
   bool get isPanLink => panProvider.isNotEmpty;
 
@@ -54,6 +84,7 @@ class PlayEpisode {
     String? panStoken,
     String? siteKey,
     String? playFlag,
+    List<PanSubtitleRef>? panSubtitles,
   }) {
     return PlayEpisode(
       name: name ?? this.name,
@@ -66,6 +97,7 @@ class PlayEpisode {
       panStoken: panStoken ?? this.panStoken,
       siteKey: siteKey ?? this.siteKey,
       playFlag: playFlag ?? this.playFlag,
+      panSubtitles: panSubtitles ?? this.panSubtitles,
     );
   }
 
@@ -80,6 +112,7 @@ class PlayEpisode {
         'panStoken': panStoken,
         if (siteKey.isNotEmpty) 'siteKey': siteKey,
         if (playFlag.isNotEmpty) 'playFlag': playFlag,
+        if (panSubtitles.isNotEmpty) 'panSubtitles': panSubtitles.map((s) => s.toJson()).toList(),
       };
 
   factory PlayEpisode.fromJson(Map<String, dynamic> json) {
@@ -94,6 +127,7 @@ class PlayEpisode {
       panStoken: (json['panStoken'] ?? '').toString(),
       siteKey: (json['siteKey'] ?? '').toString(),
       playFlag: (json['playFlag'] ?? '').toString(),
+      panSubtitles: json['panSubtitles'] is List ? (json['panSubtitles'] as List).whereType<Map>().map((e) => PanSubtitleRef.fromJson(Map<String, dynamic>.from(e))).toList() : const [],
     );
   }
 }
