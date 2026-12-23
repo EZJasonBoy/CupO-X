@@ -421,6 +421,10 @@ void main() {
                 'panscan': spec.mpvPanscan,
                 'sub-codepage': 'auto',
                 'slang': 'zh,chi,zho,chs,zh-CN,zh-Hans,cht,zh-TW,zh-Hant,en,eng',
+                'volume-max': '130',
+                'audio-channels': 'auto-safe',
+                'sub-scale': '1.00',
+                'sub-pos': '93',
               };
               expect(properties, expected, reason: 'hwdec=$hardware aspect=${spec.id}');
               expect(properties.keys, orderedEquals(expected.keys));

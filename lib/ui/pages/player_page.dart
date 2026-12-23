@@ -45,6 +45,7 @@ class PlayerPage extends StatefulWidget {
     this.initialPositionMs = 0,
     this.onOpenCloudSettings,
     @visibleForTesting this.testDisableNativePlayer = false,
+    @visibleForTesting this.testDisableAutoRouteFailover = false,
   })  : liveGroups = const [],
         initialLiveGroupIndex = 0,
         initialLiveChannelIndex = 0,
@@ -61,6 +62,7 @@ class PlayerPage extends StatefulWidget {
     this.initialLiveLineIndex = 0,
     this.liveSourceUrl = '',
     @visibleForTesting this.testDisableNativePlayer = false,
+    @visibleForTesting this.testDisableAutoRouteFailover = false,
     @visibleForTesting this.testOnLiveOpen,
   })  : vod = null,
         initialRouteIndex = 0,
@@ -75,6 +77,7 @@ class PlayerPage extends StatefulWidget {
   final int initialPositionMs;
   final VoidCallback? onOpenCloudSettings;
   final bool testDisableNativePlayer;
+  final bool testDisableAutoRouteFailover;
   final Future<void> Function(String url)? testOnLiveOpen;
 
   final List<LiveGroup> liveGroups;
@@ -158,6 +161,7 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _userPreferredSubtitleKey;
   int _openMediaToken = 0;
   int _autoSelectedSubOpenToken = -1;
+  int _autoSelectedAudioOpenToken = -1;
   bool _hasExternalTracksEvaluatedForOpen = false;
   int _selectedVariantIndex = 0;
   String? _activeProxyToken;
@@ -165,6 +169,16 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _hasReceivedValidPlayback = false;
   bool _retriedDirectWithoutProxy = false;
   int _autoFallbackStep = 0;
+  final DirectLinkRefreshGuard _directLinkRefreshGuard = DirectLinkRefreshGuard();
+  final VodRouteFailoverState _vodRouteFailover = VodRouteFailoverState();
+  bool _isRefreshingDirectLink = false;
+  double _subtitleScale = 1.0;
+  double _subtitleBottomMargin = 36.0;
+  String _audioChannelMode = 'auto-safe';
+  String _preferredAudioLang = '';
+  String _preferredSubtitleLang = '';
+  double _subtitleDelaySec = 0.0;
+  double _audioDelaySec = 0.0;
 
   // Live state
   late int _liveGroupIndex;
@@ -274,7 +288,15 @@ class _PlayerPageState extends State<PlayerPage> {
     final storage = widget.sourceManager.storage;
     _speed = storage.defaultSpeed;
     _aspectMode = storage.aspectRatioMode;
+    if (storage.isInitialized) {
+      _subtitleScale = storage.subtitleScale;
+      _subtitleBottomMargin = storage.subtitleBottomMargin;
+      _audioChannelMode = storage.audioChannelMode;
+      _preferredAudioLang = storage.preferredAudioLang;
+      _preferredSubtitleLang = storage.preferredSubtitleLang;
+    }
     _routeIndex = widget.initialRouteIndex;
+    _vodRouteFailover.reset(_routeIndex);
     _episodeIndex = widget.initialEpisodeIndex;
     _pendingSeekMs = widget.initialPositionMs;
     _liveGroupIndex = widget.initialLiveGroupIndex;
@@ -336,6 +358,9 @@ class _PlayerPageState extends State<PlayerPage> {
       aspectOverride: spec.mpvAspectOverride,
       keepAspect: spec.mpvKeepAspect,
       panscan: spec.mpvPanscan,
+      audioChannels: _audioChannelMode,
+      subtitleScale: _subtitleScale,
+      subtitlePos: SubtitleSupport.subtitleBottomMarginToMpvSubPos(_subtitleBottomMargin),
     );
     await MpvNativeConfig.applyProperties(
       properties,
@@ -516,15 +541,15 @@ class _PlayerPageState extends State<PlayerPage> {
   SubtitleViewConfiguration _buildSubtitleViewConfiguration() {
     return SubtitleViewConfiguration(
       visible: _subtitleRenderMode == SubtitleRenderMode.flutterOverlay,
-      style: const TextStyle(
+      style: TextStyle(
         color: Colors.white,
-        fontSize: 24,
+        fontSize: 24 * _subtitleScale,
         fontWeight: FontWeight.w600,
-        shadows: [
+        shadows: const [
           Shadow(color: Colors.black, blurRadius: 8),
         ],
       ),
-      padding: const EdgeInsets.only(bottom: 36),
+      padding: EdgeInsets.only(bottom: _subtitleBottomMargin),
     );
   }
 
@@ -640,6 +665,11 @@ class _PlayerPageState extends State<PlayerPage> {
     _userDisabledSubtitles = false;
     _userPreferredSubtitleKey = _subtitlePreferenceKey(track);
     _autoSelectedSubOpenToken = _openMediaToken;
+    final lang = SubtitleSupport.canonicalLanguageTag(language: track.language, title: track.title);
+    if (lang.isNotEmpty && widget.sourceManager.storage.isInitialized) {
+      unawaited(widget.sourceManager.storage.setPreferredSubtitleLang(lang));
+      _preferredSubtitleLang = lang;
+    }
     unawaited(_applySelectedSubtitleTrack(track, userInitiated: true));
   }
 
@@ -654,6 +684,63 @@ class _PlayerPageState extends State<PlayerPage> {
         SubtitleSupport.decideRenderMode(isOff: true, isBitmap: false),
       ),
     );
+  }
+
+  Future<void> _attachManualExternalSubtitle(String raw) async {
+    final parsed = SubtitleSupport.parseManualSubtitleInput(raw);
+    if (!parsed.isValid) {
+      _showHudHint(parsed.error);
+      return;
+    }
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
+    final openToken = _openMediaToken;
+    final resolver = widget.sourceManager.panResolver;
+    final title = parsed.title;
+    final uri = parsed.uri;
+    var path = parsed.path;
+    String? token;
+    try {
+      if (uri == null || uri.scheme == 'file') {
+        if (uri != null) path = uri.toFilePath();
+        if (!File(path).existsSync()) {
+          _showHudHint('本地字幕文件不存在');
+          return;
+        }
+      } else {
+        final proxied = await resolver.registerSubtitleProxy(
+          upstreamUrl: path,
+          fileName: title,
+        );
+        path = proxied.toString();
+        token = LocalStreamProxy.subtitleTokenFromUrl(path);
+        if (!mounted || _isDisposing || openToken != _openMediaToken) {
+          await resolver.unregisterSubtitleProxy(token);
+          return;
+        }
+      }
+      final lang = SubtitleSupport.inferLanguageFromFileName(title);
+      await platform.command([
+        'sub-add', path, 'select', title, lang.isEmpty ? 'auto' : lang,
+      ]);
+    } catch (e) {
+      if (token != null) await resolver.unregisterSubtitleProxy(token);
+      debugPrint('[PlayerPage] manual subtitle failed: ${e.runtimeType}');
+      if (mounted && !_isDisposing && openToken == _openMediaToken) {
+        _showHudHint('外挂字幕加载失败');
+      }
+      return;
+    }
+    if (!mounted || _isDisposing || openToken != _openMediaToken) {
+      if (token != null) await resolver.unregisterSubtitleProxy(token);
+      return;
+    }
+    if (token != null) _externalSubtitleProxyTokens.add(token);
+    _externalSubtitleTitlesForOpen.add(title.toLowerCase());
+    _userDisabledSubtitles = false;
+    _autoSelectedSubOpenToken = _openMediaToken;
+    _hasExternalTracksEvaluatedForOpen = true;
+    _showHudHint('已挂载外挂字幕');
   }
 
   void _handleSubtitleTracksUpdated(
@@ -714,6 +801,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final bestIndex = SubtitleSupport.pickPreferredSubtitleIndex(
         descriptors,
         supportsPgsDecoder: _supportsPgsDecoder,
+        preferredLanguage: _preferredSubtitleLang,
       );
       if (bestIndex >= 0 && bestIndex < realTracks.length) {
         unawaited(
@@ -743,10 +831,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _externalSubtitleTitlesForOpen.clear();
     _activeSubtitleTrackId = null;
     _hasExternalTracksEvaluatedForOpen = false;
+    _subtitleDelaySec = 0.0;
+    _audioDelaySec = 0.0;
     final platform = _player?.platform;
     if (platform is NativePlayer) {
       unawaited(_setMpvProperty(platform, 'sub-visibility', 'no'));
       unawaited(_setMpvProperty(platform, 'sub-ass', 'no'));
+      unawaited(_setMpvProperty(platform, 'sub-delay', _subtitleDelaySec.toString()));
+      unawaited(_setMpvProperty(platform, 'audio-delay', _audioDelaySec.toString()));
     }
   }
 
@@ -805,6 +897,17 @@ class _PlayerPageState extends State<PlayerPage> {
       player.stream.tracks.listen((tracks) {
         if (_isDisposing || !mounted) return;
         _handleSubtitleTracksUpdated(tracks.subtitle);
+        if (_preferredAudioLang.isNotEmpty && _autoSelectedAudioOpenToken != _openMediaToken) {
+          final audio = tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+          final index = SubtitleSupport.pickPreferredAudioIndex(
+            audio.map((t) => (id: t.id, title: t.title ?? '', language: t.language ?? '')).toList(),
+            preferredLanguage: _preferredAudioLang,
+          );
+          if (index >= 0 && index < audio.length) {
+            _autoSelectedAudioOpenToken = _openMediaToken;
+            unawaited(player.setAudioTrack(audio[index]));
+          }
+        }
       }),
     );
     _subs.add(
@@ -1060,7 +1163,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'headers': headers,
         'positionMs': positionMs,
         'speed': _speed,
-        'volume': _volume,
+        'volume': _volume.clamp(0.0, 100.0),
         'autoplay': true,
       });
       if (_isDisposing || !mounted) return;
@@ -1314,7 +1417,9 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _setPlaybackVolume(double v) async {
     if (_isDisposing || !mounted) return;
-    final clamped = v.clamp(0.0, 100.0);
+    final clamped = _isNativeEdrActive
+        ? v.clamp(0.0, 100.0)
+        : SubtitleSupport.clampPlaybackVolume(v);
     setState(() => _volume = clamped);
     if (_isNativeEdrActive) {
       try {
@@ -1325,6 +1430,53 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     await _player?.setVolume(clamped);
+  }
+
+  void _setTrackProperty(String name, String value) {
+    final platform = _player?.platform;
+    if (platform is NativePlayer) {
+      unawaited(_setMpvProperty(platform, name, value));
+    }
+  }
+
+  void _setAudioChannelMode(String mode) {
+    _audioChannelMode = mode;
+    _setTrackProperty('audio-channels', mode);
+    final storage = widget.sourceManager.storage;
+    if (storage.isInitialized) unawaited(storage.setAudioChannelMode(mode));
+  }
+
+  void _setAudioDelay(double seconds) {
+    _audioDelaySec = SubtitleSupport.clampAudioDelay(seconds);
+    _setTrackProperty('audio-delay', _audioDelaySec.toStringAsFixed(1));
+  }
+
+  void _setSubtitleDelay(double seconds) {
+    _subtitleDelaySec = SubtitleSupport.clampSubtitleDelay(seconds);
+    _setTrackProperty('sub-delay', _subtitleDelaySec.toStringAsFixed(1));
+  }
+
+  void _setSubtitleScale(double scale) {
+    _subtitleScale = SubtitleSupport.clampSubtitleScale(scale);
+    _setTrackProperty('sub-scale', _subtitleScale.toStringAsFixed(2));
+    _videoKey.currentState?.update(
+      subtitleViewConfiguration: _buildSubtitleViewConfiguration(),
+    );
+    final storage = widget.sourceManager.storage;
+    if (storage.isInitialized) unawaited(storage.setSubtitleScale(_subtitleScale));
+  }
+
+  void _setSubtitleBottomMargin(double margin) {
+    _subtitleBottomMargin = SubtitleSupport.clampSubtitleBottomMargin(margin);
+    final pos = SubtitleSupport.subtitleBottomMarginToMpvSubPos(_subtitleBottomMargin);
+    _setTrackProperty('sub-pos', pos.toString());
+    _videoKey.currentState?.update(
+      subtitleViewConfiguration: _buildSubtitleViewConfiguration(),
+    );
+    final storage = widget.sourceManager.storage;
+    if (storage.isInitialized) {
+      unawaited(storage.setSubtitleBottomMargin(_subtitleBottomMargin));
+    }
   }
 
   /// Automatic resilience on startup / format errors:
@@ -1364,31 +1516,21 @@ class _PlayerPageState extends State<PlayerPage> {
       unawaited(_loadCurrentLiveChannel(isAutoFailover: true));
       return true;
     }
-    if (_isResolving || _variants.isEmpty) return false;
-    final lower = err.toLowerCase();
-    // Strict fatal startup/format failure check: NEVER silently bypass
-    // LocalStreamProxy to single-connection direct mode on transient/non-fatal
-    // mpv messages (e.g. subtitle/audio track warnings before first frame).
-    final isFatalOpenOrFormatError =
-        lower.contains('failed to recognize file format') ||
-            lower.contains('could not open') ||
-            lower.contains('error loading') ||
-            lower.contains('loading failed') ||
-            lower.contains('unable to open') ||
-            lower.contains('connection refused') ||
-            lower.contains('http error 4') ||
-            lower.contains('http error 5');
-    if (!isFatalOpenOrFormatError) return false;
-
-    // Priority rate-limit guard: if an original download stream hits HTTP
-    // 429/403 risk-control/throttling and a rate-limit-free transcoded variant
-    // is available, switch directly to the transcoded stream instead of
-    // downgrading to single-connection direct original playback!
+    if (_isResolving) return true;
+    if (_variants.isEmpty) return false;
+    final refreshPosition = _position.inMilliseconds;
+    // On 429 or a startup 403 try the transcoded stream first. A mid-stream
+    // 403 may just need a fresh URL at the current quality.
+    final preferRefresh = refreshPosition > 2000 &&
+        _directLinkRefreshGuard.attempts == 0 &&
+        _isResolvableVodEpisode(_currentEpisode) &&
+        DirectLinkRefreshGuard.isAuthOrExpiryError(err);
     final currentVariant =
         (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
             ? _variants[_selectedVariantIndex]
             : null;
     if (AccountThrottleAutoSwitchGuard.isRateLimitError(err) &&
+        !preferRefresh &&
         currentVariant != null &&
         !AccountThrottleAutoSwitchGuard.isTranscodedVariant(currentVariant) &&
         _autoFallbackStep < 2) {
@@ -1413,6 +1555,23 @@ class _PlayerPageState extends State<PlayerPage> {
         );
         return true;
       }
+    }
+
+    if (_directLinkRefreshGuard.canRefresh(
+      error: err,
+      isResolvableEpisode: _isResolvableVodEpisode(_currentEpisode),
+      hasReceivedValidPlayback: _hasReceivedValidPlayback,
+      positionMs: refreshPosition,
+      isRefreshing: _isRefreshingDirectLink,
+    )) {
+      _directLinkRefreshGuard.markAttempt();
+      unawaited(_refreshExpiredDirectLinkAndResume(refreshPosition));
+      return true;
+    }
+    if (!fromOpenCatch &&
+        !DirectLinkRefreshGuard.isFatalMidPlaybackError(err) &&
+        !err.toLowerCase().contains('failed to recognize file format')) {
+      return false;
     }
 
     // Stage 1: bypass LocalStreamProxy only on confirmed fatal open/format errors
@@ -1463,7 +1622,71 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
-    return false;
+    return _tryAutoSwitchNextVodRoute();
+  }
+
+  bool _isResolvableVodEpisode(PlayEpisode? ep) =>
+      ep != null && (ep.isPanLink || ep.siteKey.isNotEmpty || (widget.vod?.siteKey.isNotEmpty ?? false));
+
+  Future<void> _refreshExpiredDirectLinkAndResume(int resumePosMs) async {
+    final ep = _currentEpisode;
+    if (ep == null) {
+      setState(() => _isResolving = false);
+      return;
+    }
+    final seq = ++_loadSeq;
+    final targetPosMs = resumePosMs > 2000 ? resumePosMs : _pendingSeekMs;
+    final preferredLabel = _qualityLabel;
+    _isRefreshingDirectLink = true;
+    _streamErrorSelfHeal.clear();
+    setState(() {
+      _isResolving = true;
+      _errorMessage = '';
+      _pendingSeekMs = targetPosMs;
+    });
+    _showHudHint('直链已失效，正在无感刷新续播...');
+    try {
+      await _releaseActiveProxy();
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
+      await _releaseExternalSubtitleProxies();
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
+      final stream = await widget.sourceManager.refreshEpisodeStream(
+        ep,
+        siteKey: widget.vod?.siteKey,
+        playFlag: _currentSource?.name,
+      );
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
+      final variants = stream.variants.isNotEmpty ? stream.variants : [
+        StreamVariant(label: stream.qualityLabel.isNotEmpty ? stream.qualityLabel : '直链', url: stream.url, headers: stream.headers, useLocalProxy: stream.useLocalProxy, mirrorUrls: stream.mirrorUrls, isVip: stream.isVip),
+      ];
+      _externalSubtitles = stream.subtitles;
+      final preferred = variants.indexWhere((v) => v.label == preferredLabel);
+      setState(() {
+        _variants = variants;
+        _selectedVariantIndex = preferred >= 0 ? preferred : 0;
+        _retriedDirectWithoutProxy = false;
+        _autoFallbackStep = 0;
+      });
+      await _openVariantAt(_selectedVariantIndex, seq: seq, preservePosition: false, isAutoFallback: true);
+    } on PanAuthRequiredException catch (e) {
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
+      setState(() {
+        _isResolving = false;
+        _needsCloudAuth = true;
+        _errorMessage = e.message;
+        _showOsd = true;
+      });
+    } catch (e) {
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
+      if (_tryAutoSwitchNextVodRoute(keepPosMs: targetPosMs)) return;
+      setState(() {
+        _isResolving = false;
+        _errorMessage = PanResolver.formatErrorMessage(e, providerName: '视频源');
+        _showOsd = true;
+      });
+    } finally {
+      if (seq == _loadSeq) _isRefreshingDirectLink = false;
+    }
   }
 
   void _enterImmersiveIfMobile() {
@@ -1643,8 +1866,11 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     final seq = ++_loadSeq;
+    _directLinkRefreshGuard.reset();
+    _isRefreshingDirectLink = false;
     final ep = _currentEpisode;
     if (ep == null) {
+      if (_tryAutoSwitchNextVodRoute()) return;
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
@@ -1730,6 +1956,7 @@ class _PlayerPageState extends State<PlayerPage> {
       });
     } catch (e) {
       if (_isDisposing || !mounted || seq != _loadSeq) return;
+      if (_tryAutoSwitchNextVodRoute()) return;
       final providerLabel = switch (ep.panProvider) {
         'quark' => '夸克网盘',
         'uc' => 'UC 网盘',
@@ -1797,7 +2024,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _publishBufferStatus();
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
-          ? (LocalStreamProxy.isPlaylistUrl(variant.url)
+          ? (LocalStreamProxy.isHlsPlaylistUrl(variant.url)
               ? '正在启动 ${proxy.hlsPrefetchCount} 路并发 HLS 预取缓冲 (${variant.label})...'
               : (variant.isVip == false
                   ? '正在启动 ${proxy.effectiveNonVipConcurrencyFor(variant.url)} 路非会员并发加速 (${variant.label})...'
@@ -1889,12 +2116,23 @@ class _PlayerPageState extends State<PlayerPage> {
     if (player != null) {
       _resetSubtitleStateForOpen();
       final openToken = _openMediaToken;
-      await player.open(
-        Media(
-          prepared.url,
-          httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
-        ),
-      );
+      try {
+        await player.open(
+          Media(
+            prepared.url,
+            httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
+          ),
+        );
+      } catch (e) {
+        if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
+        if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) return;
+        setState(() {
+          _isResolving = false;
+          _errorMessage = PanResolver.formatErrorMessage(e, providerName: '视频源');
+          _showOsd = true;
+        });
+        return;
+      }
       if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
       await _attachExternalSubtitlesForCurrentOpen(openToken);
       if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
@@ -2089,7 +2327,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  void _switchVodRoute(int nextRouteIndex) {
+  void _switchVodRoute(int nextRouteIndex, {bool isAutoFailover = false, int? overrideKeepPosMs}) {
     final vod = widget.vod;
     if (vod == null ||
         nextRouteIndex < 0 ||
@@ -2097,12 +2335,16 @@ class _PlayerPageState extends State<PlayerPage> {
         nextRouteIndex == _routeIndex) {
       return;
     }
-    _persistWatchProgress();
+    if (!isAutoFailover) {
+      _vodRouteFailover.reset(nextRouteIndex);
+      _directLinkRefreshGuard.reset();
+      _persistWatchProgress();
+    }
     final nextSource = vod.playSources[nextRouteIndex];
     final nextEpIdx = nextSource.episodes.isEmpty
         ? 0
         : _episodeIndex.clamp(0, nextSource.episodes.length - 1);
-    final keepPos = _position.inMilliseconds > 2000 ? _position.inMilliseconds : 0;
+    final keepPos = overrideKeepPosMs ?? (_position.inMilliseconds > 2000 ? _position.inMilliseconds : _pendingSeekMs);
     setState(() {
       _routeIndex = nextRouteIndex;
       _episodeIndex = nextEpIdx;
@@ -2110,8 +2352,22 @@ class _PlayerPageState extends State<PlayerPage> {
       _position = Duration.zero;
       _duration = Duration.zero;
     });
-    _showHudHint('切换线路：${nextSource.name}');
+    _showHudHint(isAutoFailover ? '当前线路失败，已自动切换至 ${nextSource.name}' : '切换线路：${nextSource.name}');
     _loadCurrentMedia();
+  }
+
+  bool _tryAutoSwitchNextVodRoute({int? keepPosMs}) {
+    if (widget.isLiveMode || widget.testDisableAutoRouteFailover) return false;
+    final vod = widget.vod;
+    if (vod == null || vod.playSources.length < 2) return false;
+    final next = _vodRouteFailover.nextUntriedRoute(
+      totalRoutes: vod.playSources.length,
+      currentRouteIndex: _routeIndex,
+      isEligible: (i) => vod.playSources[i].episodes.isNotEmpty,
+    );
+    if (next == null) return false;
+    _switchVodRoute(next, isAutoFailover: true, overrideKeepPosMs: keepPosMs);
+    return true;
   }
 
   Future<void> _loadCurrentLiveChannel({bool isAutoFailover = false}) async {
@@ -2241,6 +2497,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final src = _currentSource;
     if (src == null || index < 0 || index >= src.episodes.length) return;
     _persistWatchProgress();
+    _vodRouteFailover.reset(_routeIndex);
     setState(() {
       _episodeIndex = index;
       _pendingSeekMs = seekMs;
@@ -2358,10 +2615,9 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _adjustVolume(double delta) {
-    final next = (_volume + delta).clamp(0.0, 100.0);
-    if (next > 0) _lastNonZeroVolume = next;
-    unawaited(_setPlaybackVolume(next));
-    _showHudHint('音量 ${next.round()}%');
+    unawaited(_setPlaybackVolume(_volume + delta));
+    if (_volume > 0) _lastNonZeroVolume = _volume;
+    _showHudHint('音量 ${_volume.round()}%');
     _wakeOsd();
   }
 
@@ -2672,163 +2928,266 @@ class _PlayerPageState extends State<PlayerPage> {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
-        builder: (ctx) {
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      '音轨与字幕',
-                      style: TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (_isNativeEdrActive) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: CupoColors.surfaceElevated,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: CupoColors.gold.withValues(alpha: 0.4),
+        builder: (_) => StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            Widget row(String label, List<Widget> controls) => Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(label, style: const TextStyle(color: CupoColors.textSecondary)),
+                  ...controls,
+                ],
+              ),
+            );
+
+            Widget pill(String text, VoidCallback change, {bool selected = false}) =>
+                CupoFocusPill(
+                  label: text,
+                  selected: selected,
+                  fontSize: 12.5,
+                  borderRadius: 10,
+                  backgroundColor: CupoColors.surfaceElevated,
+                  onSelect: () => setSheetState(change),
+                );
+
+            Widget delay(String label, double value, double step, ValueChanged<double> set) =>
+                row(label, [
+                  pill('-${step}s', () => set(value - step)),
+                  pill('${value.toStringAsFixed(1)}s · 归零', () => set(0)),
+                  pill('+${step}s', () => set(value + step)),
+                ]);
+
+            return SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '音轨与字幕',
+                          style: TextStyle(
+                            color: CupoColors.textPrimary,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '当前为 Apple 原生 EDR 渲染模式，暂不支持内封与外挂字幕切换。',
-                              style: TextStyle(
-                                color: CupoColors.textPrimary,
-                                fontSize: 12.5,
+                        if (_isNativeEdrActive) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: CupoColors.surfaceElevated,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: CupoColors.gold.withValues(alpha: 0.4),
                               ),
                             ),
-                            const SizedBox(height: 10),
-                            CupoFocusPill(
-                              label: '切至 GPU 校色并启用完整字幕',
-                              selected: true,
-                              autofocus: true,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surface,
-                              onSelect: () {
-                                if (_isDisposing || !mounted) return;
-                                Navigator.of(ctx).pop();
-                                setState(
-                                  () => _doviPref = DoviEnginePreference.gpuShader,
-                                );
-                                _scheduleDoviSync();
-                                _showHudHint('已切换至 GPU 校色并启用完整字幕');
-                              },
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  '当前为 Apple 原生 EDR 渲染模式，暂不支持内封与外挂字幕切换。',
+                                  style: TextStyle(
+                                    color: CupoColors.textPrimary,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                CupoFocusPill(
+                                  label: '切至 GPU 校色并启用完整字幕',
+                                  selected: true,
+                                  autofocus: true,
+                                  fontSize: 12.5,
+                                  borderRadius: 10,
+                                  backgroundColor: CupoColors.surface,
+                                  onSelect: () {
+                                    if (_isDisposing || !mounted) return;
+                                    Navigator.of(ctx).pop();
+                                    setState(
+                                      () => _doviPref = DoviEnginePreference.gpuShader,
+                                    );
+                                    _scheduleDoviSync();
+                                    _showHudHint('已切换至 GPU 校色并启用完整字幕');
+                                  },
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+                        const Text(
+                          '音轨',
+                          style: TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                    const Text(
-                      '音轨',
-                      style: TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    if (audioTracks.isEmpty)
-                      const Text(
-                        '当前片源仅包含默认音轨',
-                        style: TextStyle(
-                          color: CupoColors.textMuted,
-                          fontSize: 13,
+                        const SizedBox(height: 8),
+                        if (audioTracks.isEmpty)
+                          const Text(
+                            '当前片源仅包含默认音轨',
+                            style: TextStyle(
+                              color: CupoColors.textMuted,
+                              fontSize: 13,
+                            ),
+                          )
+                        else
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (var i = 0; i < audioTracks.length; i++)
+                                CupoFocusPill(
+                                  label: _formatAudioTrackLabel(audioTracks[i]),
+                                  selected: activeAudio?.id == audioTracks[i].id,
+                                  autofocus: !_isNativeEdrActive &&
+                                      (activeAudio?.id == audioTracks[i].id ||
+                                          (i == 0 && activeAudio == null)),
+                                  fontSize: 12.5,
+                                  borderRadius: 10,
+                                  backgroundColor: CupoColors.surfaceElevated,
+                                  onSelect: () {
+                                    if (_isDisposing || !mounted) return;
+                                    _player?.setAudioTrack(audioTracks[i]);
+                                    final lang = SubtitleSupport.canonicalLanguageTag(language: audioTracks[i].language, title: audioTracks[i].title);
+                                    if (lang.isNotEmpty && widget.sourceManager.storage.isInitialized) {
+                                      _preferredAudioLang = lang;
+                                      unawaited(widget.sourceManager.storage.setPreferredAudioLang(lang));
+                                    }
+                                    Navigator.of(ctx).pop();
+                                  },
+                                ),
+                            ],
+                          ),
+                        if (!_isNativeEdrActive) ...[
+                          row('声道', [
+                            for (final (mode, label) in const [
+                              ('auto-safe', '自动 (auto-safe)'),
+                              ('stereo', '立体声 2.0'),
+                            ])
+                              pill(label, () => _setAudioChannelMode(mode),
+                                  selected: _audioChannelMode == mode),
+                          ]),
+                          delay('音画同步', _audioDelaySec, 0.1, _setAudioDelay),
+                        ],
+                        row('音量增益', [
+                          pill('-10%', () => _adjustVolume(-10)),
+                          Text(
+                            '${_volume.round()}%',
+                            style: TextStyle(
+                              color: _volume > 100 ? CupoColors.gold : CupoColors.textPrimary,
+                            ),
+                          ),
+                          pill('+10%', () => _adjustVolume(10)),
+                        ]),
+                        const SizedBox(height: 18),
+                        const Text(
+                          '内封 / 外挂字幕',
+                          style: TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      )
-                    else
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (var i = 0; i < audioTracks.length; i++)
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
                             CupoFocusPill(
-                              label: _formatAudioTrackLabel(audioTracks[i]),
-                              selected: activeAudio?.id == audioTracks[i].id,
+                              label: '关闭字幕',
+                              selected: isSubOffSelected,
                               autofocus: !_isNativeEdrActive &&
-                                  (activeAudio?.id == audioTracks[i].id ||
-                                      (i == 0 && activeAudio == null)),
+                                  audioTracks.isEmpty &&
+                                  isSubOffSelected,
                               fontSize: 12.5,
                               borderRadius: 10,
                               backgroundColor: CupoColors.surfaceElevated,
                               onSelect: () {
                                 if (_isDisposing || !mounted) return;
-                                _player?.setAudioTrack(audioTracks[i]);
+                                _disableSubtitlesByUser();
                                 Navigator.of(ctx).pop();
                               },
                             ),
-                        ],
-                      ),
-                    const SizedBox(height: 18),
-                    const Text(
-                      '内封 / 外挂字幕',
-                      style: TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        CupoFocusPill(
-                          label: '关闭字幕',
-                          selected: isSubOffSelected,
-                          autofocus: !_isNativeEdrActive &&
-                              audioTracks.isEmpty &&
-                              isSubOffSelected,
-                          fontSize: 12.5,
-                          borderRadius: 10,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          onSelect: () {
-                            if (_isDisposing || !mounted) return;
-                            _disableSubtitlesByUser();
-                            Navigator.of(ctx).pop();
-                          },
+                            for (final track in subTracks)
+                              CupoFocusPill(
+                                label: _formatSubtitleTrackLabel(track),
+                                selected: !_userDisabledSubtitles &&
+                                    effectiveSubId == track.id,
+                                autofocus: !_isNativeEdrActive &&
+                                    audioTracks.isEmpty &&
+                                    !_userDisabledSubtitles &&
+                                    effectiveSubId == track.id,
+                                fontSize: 12.5,
+                                borderRadius: 10,
+                                backgroundColor: CupoColors.surfaceElevated,
+                                onSelect: () {
+                                  if (_isDisposing || !mounted) return;
+                                  _selectSubtitleTrackByUser(track);
+                                  Navigator.of(ctx).pop();
+                                },
+                              ),
+                          ],
                         ),
-                        for (final track in subTracks)
-                          CupoFocusPill(
-                            label: _formatSubtitleTrackLabel(track),
-                            selected: !_userDisabledSubtitles &&
-                                effectiveSubId == track.id,
-                            autofocus: !_isNativeEdrActive &&
-                                audioTracks.isEmpty &&
-                                !_userDisabledSubtitles &&
-                                effectiveSubId == track.id,
-                            fontSize: 12.5,
-                            borderRadius: 10,
-                            backgroundColor: CupoColors.surfaceElevated,
-                            onSelect: () {
-                              if (_isDisposing || !mounted) return;
-                              _selectSubtitleTrackByUser(track);
-                              Navigator.of(ctx).pop();
+                        if (!_isNativeEdrActive) ...[
+                          TextButton(
+                            onPressed: () async {
+                              var input = '';
+                              final value = await showDialog<String>(
+                                context: ctx,
+                                builder: (dialogCtx) => AlertDialog(
+                                  title: const Text('添加外挂字幕'),
+                                  content: TextField(
+                                    autofocus: true,
+                                    onChanged: (value) => input = value,
+                                    decoration: const InputDecoration(hintText: '字幕链接或本地绝对路径'),
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(dialogCtx),
+                                      child: const Text('取消'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(dialogCtx, input),
+                                      child: const Text('挂载'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (value == null || !ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              await _attachManualExternalSubtitle(value);
                             },
+                            child: const Text('+ 添加外挂字幕'),
                           ),
+                          delay('字幕偏移', _subtitleDelaySec, 0.5, _setSubtitleDelay),
+                          row('字幕字号', [
+                            for (final scale in const [0.75, 1.0, 1.25, 1.5])
+                              pill('${scale}x', () => _setSubtitleScale(scale),
+                                  selected: _subtitleScale == scale),
+                          ]),
+                          row('字幕底边', [
+                            for (final (margin, label) in const [
+                              (18.0, '低'), (36.0, '标准'), (64.0, '高'), (96.0, '更高'),
+                            ])
+                              pill(label, () => _setSubtitleBottomMargin(margin),
+                                  selected: _subtitleBottomMargin == margin),
+                          ]),
+                        ],
                       ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-          );
-        },
+              );
+          },
+        ),
       );
     } finally {
       _isModalSheetOpen = false;
@@ -4039,8 +4398,8 @@ class _PlayerPageState extends State<PlayerPage> {
                     SizedBox(
                       width: 88,
                       child: Slider(
-                        value: _volume.clamp(0.0, 100.0),
-                        max: 100,
+                        value: _volume.clamp(0.0, 130.0),
+                        max: 130,
                         onChanged: (v) {
                           if (v > 0) _lastNonZeroVolume = v;
                           unawaited(_setPlaybackVolume(v));

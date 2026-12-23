@@ -61,7 +61,10 @@ class _StubPanResolver extends PanResolver {
   final PlayableStream streamToReturn;
 
   @override
-  Future<PlayableStream> resolvePlayableStream(PlayEpisode episode) async =>
+  Future<PlayableStream> resolvePlayableStream(
+    PlayEpisode episode, {
+    bool forceRefresh = false,
+  }) async =>
       streamToReturn;
 }
 

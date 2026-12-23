@@ -1051,6 +1051,38 @@ class SourceManager extends ChangeNotifier {
     return _panResolver.resolvePlayableStream(episode);
   }
 
+  /// Re-resolves a playable episode after an expiring direct link or share
+  /// token. The normal resolver signature stays unchanged for source mocks.
+  Future<PlayableStream> refreshEpisodeStream(
+    PlayEpisode episode, {
+    String? siteKey,
+    String? playFlag,
+  }) async {
+    final unwrappedUrl = CmsSourceEngine.unwrapPushUrl(episode.url);
+    final directPan = PanResolver.parsePanUrl(
+      unwrappedUrl,
+      fallbackPasscode: episode.passcode,
+    );
+    if (directPan != null) {
+      return _panResolver.resolvePlayableStream(
+        episode.copyWith(
+          url: directPan.canonicalUrl,
+          passcode: directPan.passcode,
+          panProvider: directPan.provider.id,
+        ),
+        forceRefresh: true,
+      );
+    }
+    return resolveEpisodeStream(
+      episode.copyWith(
+        panStoken: '',
+        panFileToken: episode.panProvider == 'baidu' ? '' : episode.panFileToken,
+      ),
+      siteKey: siteKey,
+      playFlag: playFlag,
+    );
+  }
+
   Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) async {
     final rawGroups = StorageService.isLocalLiveSourceUrl(source.url)
         ? await _liveEngine.parseAsync(

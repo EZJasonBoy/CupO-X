@@ -1,7 +1,15 @@
 /// Shared native playback options for both VOD and live streams.
 abstract final class MpvNativeConfig {
   static const List<String> defaultProtocolWhitelist = [
-    'file', 'http', 'https', 'tcp', 'tls', 'crypto', 'data', 'udp', 'rtp',
+    'file',
+    'http',
+    'https',
+    'tcp',
+    'tls',
+    'crypto',
+    'data',
+    'udp',
+    'rtp',
   ];
   static const String defaultStreamLavfOptions =
       'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
@@ -20,6 +28,9 @@ abstract final class MpvNativeConfig {
     required String aspectOverride,
     required String keepAspect,
     required String panscan,
+    String audioChannels = 'auto-safe',
+    double subtitleScale = 1.0,
+    int subtitlePos = 93,
   }) => {
     'cache': 'yes',
     'cache-secs': cacheSecs.toString(),
@@ -38,6 +49,10 @@ abstract final class MpvNativeConfig {
     'panscan': panscan,
     'sub-codepage': 'auto',
     'slang': 'zh,chi,zho,chs,zh-CN,zh-Hans,cht,zh-TW,zh-Hant,en,eng',
+    'volume-max': '130',
+    'audio-channels': audioChannels == 'stereo' ? 'stereo' : 'auto-safe',
+    'sub-scale': subtitleScale.clamp(0.75, 1.5).toStringAsFixed(2),
+    'sub-pos': subtitlePos.clamp(70, 100).toString(),
   };
 
   static Future<void> applyProperties(
@@ -54,6 +69,89 @@ abstract final class MpvNativeConfig {
         onError?.call(entry.key, error);
       }
     }
+  }
+}
+
+/// Bounded state machine for one silent direct-link refresh per episode.
+class DirectLinkRefreshGuard {
+  static const int maxRefreshAttemptsPerEpisode = 1;
+  int _attempts = 0;
+  int get attempts => _attempts;
+
+  static bool isAuthOrExpiryError(String err) {
+    final value = err.toLowerCase();
+    return RegExp(r'\b(?:401|403|410)\b').hasMatch(value) ||
+        value.contains('unauthorized') ||
+        value.contains('forbidden') ||
+        value.contains('gone') ||
+        value.contains('expired') ||
+        value.contains('token invalid') ||
+        value.contains('invalid token') ||
+        value.contains('authentication');
+  }
+
+  static bool isFatalMidPlaybackError(String err) {
+    final value = err.toLowerCase();
+    return isAuthOrExpiryError(value) ||
+        value.contains('http error 4') ||
+        value.contains('http error 5') ||
+        value.contains('server returned 4') ||
+        value.contains('server returned 5') ||
+        value.contains('end of file') ||
+        value.contains('loading failed') ||
+        value.contains('error loading') ||
+        value.contains('could not open') ||
+        value.contains('unable to open') ||
+        value.contains('connection reset') ||
+        value.contains('connection refused');
+  }
+
+  bool canRefresh({
+    required String error,
+    required bool isResolvableEpisode,
+    required bool hasReceivedValidPlayback,
+    required int positionMs,
+    required bool isRefreshing,
+  }) {
+    if (isRefreshing ||
+        !isResolvableEpisode ||
+        _attempts >= maxRefreshAttemptsPerEpisode) {
+      return false;
+    }
+    if (isAuthOrExpiryError(error)) return true;
+    return (hasReceivedValidPlayback || positionMs > 2000) &&
+        isFatalMidPlaybackError(error);
+  }
+
+  void markAttempt() => _attempts++;
+  void reset() => _attempts = 0;
+}
+
+/// Tracks VOD routes already attempted and returns each eligible route once.
+class VodRouteFailoverState {
+  final Set<int> _triedRoutes = <int>{};
+  void reset(int initialRouteIndex) {
+    _triedRoutes
+      ..clear()
+      ..add(initialRouteIndex);
+  }
+
+  void markTried(int routeIndex) => _triedRoutes.add(routeIndex);
+  int? nextUntriedRoute({
+    required int totalRoutes,
+    required int currentRouteIndex,
+    bool Function(int index)? isEligible,
+  }) {
+    if (totalRoutes <= 1) return null;
+    _triedRoutes.add(currentRouteIndex);
+    for (var offset = 1; offset < totalRoutes; offset++) {
+      final index = (currentRouteIndex + offset) % totalRoutes;
+      if (!_triedRoutes.contains(index) && (isEligible?.call(index) ?? true)) {
+        _triedRoutes.add(index);
+        return index;
+      }
+    }
+    return null;
   }
 }
 

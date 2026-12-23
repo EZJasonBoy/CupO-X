@@ -48,6 +48,11 @@ class StorageService {
   static const String _kHardwareDecode = 'cupox.player.hardware_decode';
   static const String _kDefaultSpeed = 'cupox.player.default_speed';
   static const String _kAspectRatioMode = 'cupox.player.aspect_ratio_mode';
+  static const String _kPreferredAudioLang = 'cupox.player.preferred_audio_lang';
+  static const String _kPreferredSubtitleLang = 'cupox.player.preferred_subtitle_lang';
+  static const String _kSubtitleScale = 'cupox.player.subtitle_scale';
+  static const String _kSubtitleBottomMargin = 'cupox.player.subtitle_bottom_margin';
+  static const String _kAudioChannelMode = 'cupox.player.audio_channel_mode';
   static const String _kLiveAutoPlayOnEnter = 'cupox.live.auto_play_on_enter';
   static const String _kLastLiveChannelJson = 'cupox.live.last_channel_json';
 
@@ -588,6 +593,50 @@ class StorageService {
 
   Future<void> setAspectRatioMode(String mode) async {
     await _requirePrefs.setString(_kAspectRatioMode, mode.trim());
+  }
+
+  String get preferredAudioLang =>
+      _requirePrefs.getString(_kPreferredAudioLang) ?? '';
+
+  Future<void> setPreferredAudioLang(String language) async {
+    await _requirePrefs.setString(_kPreferredAudioLang, language.trim());
+  }
+
+  String get preferredSubtitleLang =>
+      _requirePrefs.getString(_kPreferredSubtitleLang) ?? '';
+
+  Future<void> setPreferredSubtitleLang(String language) async {
+    await _requirePrefs.setString(_kPreferredSubtitleLang, language.trim());
+  }
+
+  double get subtitleScale =>
+      (_requirePrefs.getDouble(_kSubtitleScale) ?? 1.0).clamp(0.75, 1.5).toDouble();
+
+  Future<void> setSubtitleScale(double scale) async {
+    await _requirePrefs.setDouble(_kSubtitleScale, scale.clamp(0.75, 1.5).toDouble());
+  }
+
+  double get subtitleBottomMargin =>
+      (_requirePrefs.getDouble(_kSubtitleBottomMargin) ?? 36.0)
+          .clamp(12.0, 120.0).toDouble();
+
+  Future<void> setSubtitleBottomMargin(double margin) async {
+    await _requirePrefs.setDouble(
+      _kSubtitleBottomMargin,
+      margin.clamp(12.0, 120.0).toDouble(),
+    );
+  }
+
+  String get audioChannelMode {
+    final mode = _requirePrefs.getString(_kAudioChannelMode);
+    return mode == 'stereo' ? 'stereo' : 'auto-safe';
+  }
+
+  Future<void> setAudioChannelMode(String mode) async {
+    await _requirePrefs.setString(
+      _kAudioChannelMode,
+      mode == 'stereo' ? 'stereo' : 'auto-safe',
+    );
   }
 
   /// Whether entering the Live tab automatically opens playback for the last

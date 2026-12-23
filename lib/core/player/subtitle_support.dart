@@ -9,13 +9,22 @@ import '../utils/gbk_decoder.dart';
 /// bitmap subtitles (PGS/VobSub/DVB) render natively through libmpv while text
 /// subtitles (SRT/ASS/VTT/TX3G) render through Flutter's system CJK font stack
 /// (preventing Android tofu boxes and eliminating double-layer ghosting).
-enum SubtitleRenderMode {
-  off,
-  flutterOverlay,
-  mpvNativeBitmap,
+enum SubtitleRenderMode { off, flutterOverlay, mpvNativeBitmap }
+
+class ParsedManualSubtitleInput {
+  const ParsedManualSubtitleInput({
+    required this.path,
+    required this.title,
+    this.error = '',
+    this.uri,
+  });
+  final String path;
+  final String title;
+  final String error;
+  final Uri? uri;
+  bool get isValid => error.isEmpty;
 }
 
-/// Pure-Dart metadata descriptor for a subtitle track (embedded or external).
 class SubtitleTrackDescriptor {
   const SubtitleTrackDescriptor({
     this.id = '',
@@ -168,11 +177,7 @@ abstract final class SubtitleSupport {
     caseSensitive: false,
   );
 
-  static bool isPgsSubtitle({
-    String? codec,
-    String? title,
-    String? sourceUrl,
-  }) {
+  static bool isPgsSubtitle({String? codec, String? title, String? sourceUrl}) {
     final codecLower = (codec ?? '').trim().toLowerCase();
     if (codecLower.isNotEmpty && _explicitTextCodecRegex.hasMatch(codecLower)) {
       return false;
@@ -270,7 +275,10 @@ abstract final class SubtitleSupport {
           return false;
         }
         if (decoded is Map) {
-          final joined = decoded.values.map((v) => '$v').join(' ').toLowerCase();
+          final joined = decoded.values
+              .map((v) => '$v')
+              .join(' ')
+              .toLowerCase();
           if (joined.isEmpty) return true;
           return joined.contains('pgssub') ||
               joined.contains('hdmv_pgs_subtitle');
@@ -305,19 +313,23 @@ abstract final class SubtitleSupport {
   static int pickPreferredSubtitleIndex(
     List<SubtitleTrackDescriptor> tracks, {
     bool supportsPgsDecoder = true,
+    String preferredLanguage = '',
   }) {
     if (tracks.isEmpty) return -1;
+    final preferred = canonicalLanguageTag(language: preferredLanguage);
 
     var bestIndex = 0;
     var bestScore = _scoreTrack(
       tracks[0],
       supportsPgsDecoder: supportsPgsDecoder,
+      preferredLanguage: preferred,
     );
 
     for (var i = 1; i < tracks.length; i++) {
       final candidateScore = _scoreTrack(
         tracks[i],
         supportsPgsDecoder: supportsPgsDecoder,
+        preferredLanguage: preferred,
       );
       if (candidateScore > bestScore) {
         bestScore = candidateScore;
@@ -330,9 +342,22 @@ abstract final class SubtitleSupport {
   static int _scoreTrack(
     SubtitleTrackDescriptor track, {
     required bool supportsPgsDecoder,
+    String preferredLanguage = '',
   }) {
     final text = '${track.language} ${track.title}'.trim();
     var score = _languagePriorityScore(text);
+    final preferred = preferredLanguage;
+    if (preferred.isNotEmpty) {
+      final actual = canonicalLanguageTag(
+        language: track.language,
+        title: track.title,
+      );
+      if (actual == preferred) {
+        score += 1000;
+      } else if (preferred == 'zh' && actual.startsWith('zh-')) {
+        score += 700;
+      }
+    }
 
     final isPgs = isPgsSubtitle(
       codec: track.codec,
@@ -349,6 +374,117 @@ abstract final class SubtitleSupport {
     if (_commentaryRegex.hasMatch(text)) score -= 80;
     if (_forcedOrSdhRegex.hasMatch(text)) score -= 30;
     return score;
+  }
+
+  static String canonicalLanguageTag({String? language, String? title}) {
+    final raw = '${language ?? ''} ${title ?? ''}'.trim();
+    final lower = raw.toLowerCase();
+    final languageLower = (language ?? '').trim().toLowerCase();
+    if (lower.isEmpty || RegExp(r'^(und|unknown|auto)\b').hasMatch(languageLower)) {
+      return '';
+    }
+    if (lower.contains('粤') ||
+        lower.contains('廣東') ||
+        lower.contains('广东') ||
+        lower.contains('cantonese') ||
+        lower.contains('yue')) {
+      return 'yue';
+    }
+    if (_simplifiedZhRegex.hasMatch(raw) ||
+        lower.contains('mandarin') ||
+        lower.contains('國語')) {
+      return 'zh-Hans';
+    }
+    if (_traditionalZhRegex.hasMatch(raw)) {
+      return 'zh-Hant';
+    }
+    if (_generalZhRegex.hasMatch(raw)) {
+      return 'zh';
+    }
+    if (_englishRegex.hasMatch(raw)) {
+      return 'en';
+    }
+    if (_japaneseRegex.hasMatch(raw)) {
+      return 'ja';
+    }
+    if (_koreanRegex.hasMatch(raw)) {
+      return 'ko';
+    }
+    return RegExp(r'^([a-z]{2,3})(?:[-_][a-z]{2,4})?$')
+            .firstMatch(languageLower)
+            ?.group(1) ??
+        '';
+  }
+
+  static int pickPreferredAudioIndex(
+    List<({String id, String title, String language})> tracks, {
+    required String preferredLanguage,
+  }) {
+    final preferred = canonicalLanguageTag(language: preferredLanguage);
+    if (preferred.isEmpty) return -1;
+    for (var i = 0; i < tracks.length; i++) {
+      final actual = canonicalLanguageTag(
+        language: tracks[i].language,
+        title: tracks[i].title,
+      );
+      if (actual == preferred ||
+          (preferred == 'zh' && actual.startsWith('zh'))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  static double clampPlaybackVolume(double v) => v.clamp(0.0, 130.0).toDouble();
+  static double clampSubtitleScale(double s) =>
+      ((s * 100).round() / 100.0).clamp(0.75, 1.5).toDouble();
+  static double clampSubtitleBottomMargin(double px) =>
+      px.clamp(12.0, 120.0).toDouble();
+  static int subtitleBottomMarginToMpvSubPos(double px) {
+    final margin = clampSubtitleBottomMargin(px);
+    return (98 - ((margin - 12) * 23 / 108)).round().clamp(70, 100);
+  }
+
+  static double clampSubtitleDelay(double sec) =>
+      ((sec * 10).round() / 10.0).clamp(-30.0, 30.0).toDouble();
+  static double clampAudioDelay(double sec) =>
+      ((sec * 10).round() / 10.0).clamp(-10.0, 10.0).toDouble();
+
+  static ParsedManualSubtitleInput parseManualSubtitleInput(String raw) {
+    final input = raw.trim();
+    if (input.isEmpty) {
+      return const ParsedManualSubtitleInput(
+        path: '',
+        title: '',
+        error: '请输入字幕链接或本地路径',
+      );
+    }
+    if (input.startsWith('/') || RegExp(r'^[A-Za-z]:[\\/]').hasMatch(input)) {
+      final name = input.split(RegExp(r'[/\\]')).last;
+      return ParsedManualSubtitleInput(
+        path: input,
+        title: name.isEmpty ? '外挂字幕' : name,
+      );
+    }
+    final uri = Uri.tryParse(input);
+    if (uri == null ||
+        !switch (uri.scheme) {
+          'https' || 'http' => uri.host.isNotEmpty,
+          'file' => uri.path.length > 1 && uri.path.startsWith('/'),
+          _ => false,
+        }) {
+      return const ParsedManualSubtitleInput(
+        path: '',
+        title: '',
+        error: '仅支持 http(s)、file 或绝对路径',
+      );
+    }
+    final name = uri.pathSegments.lastOrNull ?? '';
+    return ParsedManualSubtitleInput(
+      path: uri.toString(),
+      uri: uri,
+      title: name.isEmpty ? '外挂字幕' : name,
+    );
   }
 
   static int _languagePriorityScore(String text) {
@@ -384,7 +520,8 @@ abstract final class SubtitleSupport {
       parts.add(title);
     }
 
-    if (langLabel.isNotEmpty && !_titleAlreadyExpressesLanguage(title, langLabel)) {
+    if (langLabel.isNotEmpty &&
+        !_titleAlreadyExpressesLanguage(title, langLabel)) {
       parts.add(langLabel);
     }
 
@@ -428,7 +565,9 @@ abstract final class SubtitleSupport {
       return true;
     }
     if (langLabel == '简体中文' &&
-        (title.contains('简体') || title.contains('简中') || title.contains('简英'))) {
+        (title.contains('简体') ||
+            title.contains('简中') ||
+            title.contains('简英'))) {
       return true;
     }
     if (langLabel == '繁体中文' &&
@@ -439,8 +578,7 @@ abstract final class SubtitleSupport {
       return true;
     }
     if (langLabel == '英文' &&
-        (title.contains('英语') ||
-            title.toLowerCase().contains('english'))) {
+        (title.contains('英语') || title.toLowerCase().contains('english'))) {
       return true;
     }
     return false;
@@ -475,8 +613,8 @@ abstract final class SubtitleSupport {
     if (isPgs) {
       return supportsPgsDecoder ? 'PGS' : 'PGS(内核不支持)';
     }
-    final probe =
-        '${track.codec} ${track.decoder} ${track.sourceUrl}'.toLowerCase();
+    final probe = '${track.codec} ${track.decoder} ${track.sourceUrl}'
+        .toLowerCase();
     if (probe.contains('dvd_subtitle') ||
         probe.contains('dvdsub') ||
         probe.contains('vobsub') ||
@@ -568,7 +706,8 @@ abstract final class SubtitleSupport {
         continue;
       }
 
-      final exactOrPrefixStemMatch = videoStem.isNotEmpty &&
+      final exactOrPrefixStemMatch =
+          videoStem.isNotEmpty &&
           subCleanBase.isNotEmpty &&
           (subCleanBase == videoStem ||
               subStem.startsWith(videoStem) ||
@@ -576,7 +715,7 @@ abstract final class SubtitleSupport {
       final episodeMatch = videoEp != null && subEp != null && videoEp == subEp;
       final singleMovieFallback =
           (isSingleVideoDir && (isSameDir || isUnderVideoSubs)) ||
-              isSingleVideoShare;
+          isSingleVideoShare;
 
       if (!exactOrPrefixStemMatch && !episodeMatch && !singleMovieFallback) {
         continue;
@@ -681,7 +820,8 @@ abstract final class SubtitleSupport {
     }
 
     // PGS (.sup) magic 'PG' (0x50 0x47)
-    final isKnownTextExt = lowerName.endsWith('.srt') ||
+    final isKnownTextExt =
+        lowerName.endsWith('.srt') ||
         lowerName.endsWith('.ass') ||
         lowerName.endsWith('.ssa') ||
         lowerName.endsWith('.vtt') ||
@@ -713,7 +853,10 @@ abstract final class SubtitleSupport {
   static bool looksLikeHtmlOrJsonErrorPayload(List<int> bytes) {
     if (bytes.isEmpty) return false;
     final sample = bytes.length > 1024 ? bytes.sublist(0, 1024) : bytes;
-    final text = utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
+    final text = utf8
+        .decode(sample, allowMalformed: true)
+        .trimLeft()
+        .toLowerCase();
     if (text.startsWith('<!doctype html') ||
         text.startsWith('<html') ||
         text.startsWith('<head') ||
@@ -736,7 +879,7 @@ abstract final class SubtitleSupport {
   }
 
   static ({Uint8List bytes, String contentType, bool isBinary})
-      normalizeExternalSubtitlePayload({
+  normalizeExternalSubtitlePayload({
     String? fileName,
     required List<int> bytes,
   }) {
@@ -749,12 +892,14 @@ abstract final class SubtitleSupport {
       );
     }
     final decodedText = CupoTextDecoder.decodeBytes(bytes);
-    final isVtt = (fileName ?? '').trim().toLowerCase().endsWith('.vtt') ||
+    final isVtt =
+        (fileName ?? '').trim().toLowerCase().endsWith('.vtt') ||
         decodedText.trimLeft().startsWith('WEBVTT');
     return (
       bytes: Uint8List.fromList(utf8.encode(decodedText)),
-      contentType:
-          isVtt ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8',
+      contentType: isVtt
+          ? 'text/vtt; charset=utf-8'
+          : 'text/plain; charset=utf-8',
       isBinary: false,
     );
   }

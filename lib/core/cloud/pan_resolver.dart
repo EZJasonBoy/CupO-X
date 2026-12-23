@@ -401,7 +401,10 @@ class PanResolver {
   /// Resolves any [PlayEpisode] into a [PlayableStream] ready for `media_kit`.
   /// Throws [PanAuthRequiredException] with clear Chinese instructions if the
   /// corresponding cloud drive cookie has not been configured yet.
-  Future<PlayableStream> resolvePlayableStream(PlayEpisode episode) async {
+  Future<PlayableStream> resolvePlayableStream(
+    PlayEpisode episode, {
+    bool forceRefresh = false,
+  }) async {
     final parsed = parsePanUrl(
       episode.url,
       fallbackPasscode: episode.passcode,
@@ -448,7 +451,7 @@ class PanResolver {
           shareFidToken: targetEpisode.panFileToken,
           fileName: targetFileName,
           cookie: cookie,
-          stoken: targetEpisode.panStoken,
+          stoken: forceRefresh ? '' : targetEpisode.panStoken,
           onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
         );
       }
@@ -459,7 +462,7 @@ class PanResolver {
         shareFidToken: targetEpisode.panFileToken,
         fileName: targetFileName,
         cookie: cookie,
-        stoken: targetEpisode.panStoken,
+        stoken: forceRefresh ? '' : targetEpisode.panStoken,
         siblingSubtitles: siblingSubtitles,
         onCookieUpdated: (updated) => storage.setQuarkCookie(updated),
       );
@@ -467,9 +470,9 @@ class PanResolver {
 
     if (parsed.provider == PanProvider.baidu) {
       final parts = targetEpisode.panStoken.split('|');
-      final shareId = parts.isNotEmpty ? parts[0] : '';
-      final uk = parts.length > 1 ? parts[1] : '';
-      final sekey = parts.length > 2 ? parts.sublist(2).join('|') : '';
+      final shareId = forceRefresh ? '' : (parts.isNotEmpty ? parts[0] : '');
+      final uk = forceRefresh ? '' : (parts.length > 1 ? parts[1] : '');
+      final sekey = forceRefresh ? '' : (parts.length > 2 ? parts.sublist(2).join('|') : '');
       final siblingSubtitles = targetEpisode.panSubtitles
           .map(
             (s) => BaiduShareFile(
@@ -488,7 +491,7 @@ class PanResolver {
         shareId: shareId,
         uk: uk,
         seriesTitle: targetEpisode.name,
-        initialShareCookie: targetEpisode.panFileToken,
+        initialShareCookie: forceRefresh ? '' : targetEpisode.panFileToken,
         initialSekey: sekey,
         siblingSubtitles: siblingSubtitles,
         onCookieUpdated: (updated) => storage.setBaiduCookie(updated),
@@ -511,7 +514,7 @@ class PanResolver {
       shareFidToken: targetEpisode.panFileToken,
       fileName: targetFileName,
       cookie: cookie,
-      stoken: targetEpisode.panStoken,
+      stoken: forceRefresh ? '' : targetEpisode.panStoken,
       siblingSubtitles: ucSiblingSubtitles,
       onCookieUpdated: (updated) => storage.setUcCookie(updated),
     );
@@ -534,16 +537,17 @@ class PanResolver {
     bool? isVip,
   }) async {
     final lowerUrl = url.toLowerCase();
-    final isPlaylist = LocalStreamProxy.isPlaylistUrl(url);
+    final isHls = LocalStreamProxy.isHlsPlaylistUrl(url);
+    final isDash = LocalStreamProxy.isDashManifestUrl(url);
     final host = Uri.tryParse(url)?.host ?? '';
     final hasCookieHeader =
         headers.keys.any((k) => k.toLowerCase() == 'cookie');
-    final isCloudAuthHls = isPlaylist &&
+    final isCloudAuthHls = isHls &&
         (lowerUrl.contains('/api/streaming') ||
             lowerUrl.contains('baidu.com') ||
             DohResolver.isDomesticCloudDriveHost(host) ||
             hasCookieHeader);
-    if (!useLocalProxy || (isPlaylist && !isCloudAuthHls)) {
+    if (!useLocalProxy || (isDash && !hasCookieHeader) || (isHls && !isCloudAuthHls)) {
       return PreparedPlaybackStream(
         url: url,
         headers: headers,

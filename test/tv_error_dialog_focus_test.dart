@@ -149,6 +149,7 @@ void main() {
             sourceManager: manager,
             vod: vod,
             testDisableNativePlayer: true,
+            testDisableAutoRouteFailover: true,
           ),
         ),
       );
