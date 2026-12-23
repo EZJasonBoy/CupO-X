@@ -38,6 +38,11 @@ class PlayerTouchGestureLayer extends StatefulWidget {
     super.key,
     required this.onTap,
     required this.onDoubleTapDown,
+    this.locked = false,
+    this.allowLongPressSpeed = false,
+    this.onLongPressSpeedStart,
+    this.onLongPressSpeedEnd,
+    this.onHorizontalSeekStart,
     this.deviceControls = const PlayerDeviceControls(),
     this.allowHorizontalSeek = false,
     this.currentPosition = Duration.zero,
@@ -49,6 +54,11 @@ class PlayerTouchGestureLayer extends StatefulWidget {
     super.key,
     required this.onTap,
     required this.onDoubleTapDown,
+    this.locked = false,
+    this.allowLongPressSpeed = false,
+    this.onLongPressSpeedStart,
+    this.onLongPressSpeedEnd,
+    this.onHorizontalSeekStart,
     required this.allowHorizontalSeek,
     required this.onHorizontalSeekCommit,
     required this.readProgress,
@@ -73,6 +83,11 @@ class PlayerTouchGestureLayer extends StatefulWidget {
   static const double _directionLockSlop = 8.0;
   static const double _verticalDominanceRatio = 1.15;
 
+  final bool locked;
+  final bool allowLongPressSpeed;
+  final VoidCallback? onLongPressSpeedStart;
+  final VoidCallback? onLongPressSpeedEnd;
+  final VoidCallback? onHorizontalSeekStart;
   final VoidCallback onTap;
   final GestureTapDownCallback onDoubleTapDown;
   final PlayerDeviceControls deviceControls;
@@ -88,6 +103,7 @@ class PlayerTouchGestureLayer extends StatefulWidget {
 
 class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
     with WidgetsBindingObserver {
+  bool _isLongPressSpeedActive = false;
   bool _sessionStarted = false;
   double? _initialBrightness;
   bool _didModifyBrightness = false;
@@ -214,6 +230,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
 
   @override
   void dispose() {
+    if (_isLongPressSpeedActive) widget.onLongPressSpeedEnd?.call();
     WidgetsBinding.instance.removeObserver(this);
     _hudFadeTimer?.cancel();
     if (_sessionStarted) {
@@ -229,12 +246,8 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
     super.dispose();
   }
 
-  void _handlePanDown(DragDownDetails details) {
+  bool _insideGestureArea(Offset pos) {
     final height = _viewportSize.height;
-    if (height <= 0) {
-      _activeAxis = _TouchDragAxis.ignored;
-      return;
-    }
     final mediaPadding = MediaQuery.paddingOf(context);
     final topSafe = math.max(
       PlayerTouchGestureLayer.minTopSafeMargin,
@@ -244,13 +257,35 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
       PlayerTouchGestureLayer.minBottomSafeMargin,
       mediaPadding.bottom,
     );
+    return pos.dy >= topSafe && pos.dy <= height - bottomSafe;
+  }
+
+  void _startSpeed(LongPressStartDetails details) {
+    if (!_insideGestureArea(details.localPosition)) return;
+    setState(() => _isLongPressSpeedActive = true);
+    widget.onLongPressSpeedStart?.call();
+  }
+
+  void _endSpeed() {
+    if (!_isLongPressSpeedActive) return;
+    setState(() => _isLongPressSpeedActive = false);
+    widget.onLongPressSpeedEnd?.call();
+  }
+
+  @override
+  void didUpdateWidget(PlayerTouchGestureLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.locked || !widget.allowLongPressSpeed) _endSpeed();
+  }
+
+  void _handlePanDown(DragDownDetails details) {
     final pos = details.localPosition;
     _dragStartPos = pos;
     _accumDx = 0;
     _accumDy = 0;
     _isHorizontalSeeking = false;
 
-    if (pos.dy < topSafe || pos.dy > height - bottomSafe) {
+    if (!_insideGestureArea(pos)) {
       _activeAxis = _TouchDragAxis.ignored;
       return;
     }
@@ -290,6 +325,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
             duration.inMilliseconds > 0 &&
             widget.onHorizontalSeekCommit != null) {
           _isHorizontalSeeking = true;
+          widget.onHorizontalSeekStart?.call();
           _seekBaseMs = position.inMilliseconds;
           _seekDurationMs = duration.inMilliseconds;
           _seekTargetMs = _seekBaseMs;
@@ -400,7 +436,8 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
 
   @override
   Widget build(BuildContext context) {
-    final enableMobileTouch = CupoDeviceProfile.isMobileTouch(context);
+    final enableMobileTouch = !widget.locked && CupoDeviceProfile.isMobileTouch(context);
+    final allowSpeed = enableMobileTouch && widget.allowLongPressSpeed;
 
     return LayoutBuilder(
       builder: (_, constraints) {
@@ -413,7 +450,10 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
               behavior: HitTestBehavior.translucent,
               dragStartBehavior: DragStartBehavior.down,
               onTap: widget.onTap,
-              onDoubleTapDown: widget.onDoubleTapDown,
+              onDoubleTapDown: widget.locked ? null : widget.onDoubleTapDown,
+              onLongPressStart: allowSpeed ? _startSpeed : null,
+              onLongPressEnd: allowSpeed ? (_) => _endSpeed() : null,
+              onLongPressCancel: allowSpeed ? _endSpeed : null,
               onPanDown: enableMobileTouch ? _handlePanDown : null,
               onPanUpdate: enableMobileTouch ? _handlePanUpdate : null,
               onPanEnd: enableMobileTouch
@@ -423,6 +463,27 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
                   ? () => _finishPan(commitSeek: false)
                   : null,
             ),
+            if (_isLongPressSpeedActive)
+              IgnorePointer(
+                child: SafeArea(
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: Container(
+                      key: const Key('player_long_press_speed_capsule'),
+                      margin: const EdgeInsets.only(top: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xCC0A0B0E),
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      child: const Text(
+                        '2.0x 倍速播放中',
+                        style: TextStyle(color: Colors.white, fontSize: 13),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             if (enableMobileTouch)
               IgnorePointer(
                 child: Center(

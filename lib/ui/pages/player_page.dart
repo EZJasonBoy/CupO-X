@@ -18,6 +18,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
 import '../../core/player/mpv_error_classifier.dart';
+import '../../core/player/player_device_controls.dart';
 import '../../core/player/subtitle_support.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/player/stream_throttle_guard.dart';
@@ -94,14 +95,17 @@ class PlayerPage extends StatefulWidget {
     Duration? position,
     Duration? duration,
     Duration? buffered,
+    bool? completed,
+    Player? player,
   }) {
     final session = state as _PlayerPageState;
+    if (player != null) session._player = player;
     if (duration != null) {
-      session._duration = duration;
-      session._publishProgress();
+      session._onDuration(duration);
     }
     if (buffered != null) session._onBuffer(buffered);
     if (position != null) session._onPosition(position);
+    if (completed != null) session._onCompletionChanged(completed);
   }
 
   @visibleForTesting
@@ -148,6 +152,32 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _routeIndex;
   late int _episodeIndex;
   int _pendingSeekMs = 0;
+  int _introSkipSec = 0;
+  int _outroSkipSec = 0;
+  bool _appliedIntroSkipForEpisode = false;
+  bool _triggeredOutroForEpisode = false;
+  bool _wasCompleted = false;
+  int _nextEpisodeCountdownSec = 0;
+  Timer? _nextEpisodeCountdownTimer;
+  final _chapters = ValueNotifier<List<MediaChapter>>(const []);
+  String? _hwdecBadge;
+  var _chapterQuery = (token: -1, retry: false);
+  var _hwdecQuery = (token: -1, retry: false);
+  final _nextEpisodePrefetch = NextEpisodePrefetchState<PlayableStream>();
+  bool _prefetchedNextForCurrentEpisode = false;
+  final _seekAccelerator = SeekRepeatAccelerator();
+  int? _heldSeekMs;
+  final _deviceControls = const PlayerDeviceControls();
+  bool get _useAudioFocus =>
+      !widget.testDisableNativePlayer && !kIsWeb && Platform.isAndroid;
+  bool _isScreenLocked = false;
+  bool _showLockOverlayButton = false;
+  Timer? _lockOverlayTimer;
+  double? _speedBeforeLongPress;
+  late final _liveDigitBuffer = LiveDigitInputBuffer(
+    onChanged: () => setState(() {}),
+    onCommit: _selectLiveNumber,
+  );
   List<StreamVariant> _variants = const [];
   List<playback_models.SubtitleTrack> _externalSubtitles = const [];
   final List<String> _externalSubtitleProxyTokens = [];
@@ -233,7 +263,7 @@ class _PlayerPageState extends State<PlayerPage> {
       MpvStreamErrorSelfHealState();
   bool _needsCloudAuth = false;
   bool _osdVisible = true;
-  bool get _showOsd => _osdVisible;
+  bool get _showOsd => _osdVisible && !_isScreenLocked;
   set _showOsd(bool visible) {
     _osdVisible = visible;
     if (visible) {
@@ -281,11 +311,34 @@ class _PlayerPageState extends State<PlayerPage> {
       (Platform.isIOS ||
           (Platform.isAndroid && !CupoDeviceProfile.isAndroidTvNative));
 
+  void _initEpisode() {
+    _routeIndex = widget.initialRouteIndex;
+    _vodRouteFailover.reset(_routeIndex);
+    _episodeIndex = widget.initialEpisodeIndex;
+    _pendingSeekMs = widget.initialPositionMs;
+    final key = widget.vod?.vodKey;
+    if (key == null) return;
+    final settings = widget.sourceManager.storage.getVodSkipSettings(key);
+    _introSkipSec = settings.introSec;
+    _outroSkipSec = settings.outroSec;
+  }
+
+  @override
+  void didUpdateWidget(PlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.vod?.vodKey == widget.vod?.vodKey) return;
+    _nextEpisodePrefetch.clear();
+    _initEpisode();
+    _position = _duration = Duration.zero;
+    _loadCurrentMedia();
+  }
+
   @override
   void initState() {
     super.initState();
     CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'enter mode=${widget.isLiveMode ? "live" : "vod"}');
     final storage = widget.sourceManager.storage;
+    _initEpisode();
     _speed = storage.defaultSpeed;
     _aspectMode = storage.aspectRatioMode;
     if (storage.isInitialized) {
@@ -295,10 +348,6 @@ class _PlayerPageState extends State<PlayerPage> {
       _preferredAudioLang = storage.preferredAudioLang;
       _preferredSubtitleLang = storage.preferredSubtitleLang;
     }
-    _routeIndex = widget.initialRouteIndex;
-    _vodRouteFailover.reset(_routeIndex);
-    _episodeIndex = widget.initialEpisodeIndex;
-    _pendingSeekMs = widget.initialPositionMs;
     _liveGroupIndex = widget.initialLiveGroupIndex;
     _liveChannelIndex = widget.initialLiveChannelIndex;
     _liveLineIndex = widget.initialLiveLineIndex;
@@ -324,6 +373,13 @@ class _PlayerPageState extends State<PlayerPage> {
         hardwareDecode: storage.hardwareDecode,
       );
 
+      if (_useAudioFocus) {
+        _deviceControls.setAudioFocusLostHandler(({required isTransient}) {
+          if (!_isPlaying) return;
+          unawaited(player.pause());
+          _showHudHint('音频焦点被占用，已暂停');
+        });
+      }
       _bindPlayerStreams();
       if (_isApple) {
         _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
@@ -868,9 +924,186 @@ class _PlayerPageState extends State<PlayerPage> {
     _publishProgress();
   }
 
+  Future<void> _prefetchNextEpisode() async {
+    final route = _routeIndex;
+    final index = _episodeIndex + 1;
+    final source = _currentSource!;
+    final ep = source.episodes[index];
+    final generation = _nextEpisodePrefetch.beginPrefetch(
+      routeIndex: route,
+      episodeIndex: index,
+      episodeUrl: ep.url,
+    );
+    if (generation == null) return;
+    try {
+      final stream = await widget.sourceManager.resolveEpisodeStream(
+        ep,
+        siteKey: widget.vod?.siteKey,
+        playFlag: source.name,
+      );
+      _nextEpisodePrefetch.completePrefetch(
+        generation: generation,
+        routeIndex: route,
+        episodeIndex: index,
+        episodeUrl: ep.url,
+        value: stream,
+      );
+    } on StateError {
+      // CatVod reports an invalidated source or unavailable JS runtime this way.
+      _nextEpisodePrefetch.failPrefetch(generation: generation);
+    } on Exception {
+      _nextEpisodePrefetch.failPrefetch(generation: generation);
+    }
+  }
+
+  void _onCompletionChanged(bool completed) {
+    // EDR includes the completion flag in every state notification.
+    if (_isResolving || _wasCompleted == completed) return;
+    _wasCompleted = completed;
+    if (completed) _startNextEpisodeCountdown();
+  }
+
+  void _startNextEpisodeCountdown() {
+    if (_nextEpisodeCountdownSec > 0 ||
+        !_hasNextEpisode ||
+        _isResolving ||
+        _isDraggingSlider ||
+        _errorMessage.isNotEmpty) {
+      return;
+    }
+    if (!_isModalSheetOpen) _keyboardFocusNode.requestFocus();
+    setState(() => _nextEpisodeCountdownSec = 5);
+    _nextEpisodeCountdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_isDisposing || !mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() => _nextEpisodeCountdownSec--);
+      if (_nextEpisodeCountdownSec == 0) {
+        timer.cancel();
+        _playEpisode(_episodeIndex + 1);
+      }
+    });
+  }
+
+  void _cancelNextEpisodeCountdown() {
+    if (_nextEpisodeCountdownSec == 0) return;
+    _nextEpisodeCountdownTimer?.cancel();
+    setState(() => _nextEpisodeCountdownSec = 0);
+  }
+
+  void _applyInitialPosition(int durationMs) {
+    if (widget.isLiveMode || (_appliedIntroSkipForEpisode && _pendingSeekMs == 0)) return;
+    final pending = _pendingSeekMs;
+    _pendingSeekMs = 0;
+    final intro = _appliedIntroSkipForEpisode
+        ? null
+        : SkipIntroOutroPlanner.resolveAutoIntroSeekMs(
+            introSec: _introSkipSec,
+            pendingSeekMs: pending,
+            durationMs: durationMs,
+          );
+    // Consume the decision even on resume so a later duration update cannot rewind.
+    _appliedIntroSkipForEpisode = true;
+    if (intro != null) {
+      unawaited(_seekToPosition(Duration(milliseconds: intro), exact: true));
+      _showHudHint('已跳过片头 ${formatPlaybackTime(intro)}');
+    } else if (!_isNativeEdrActive && pending > 2000 && pending < durationMs - 3000) {
+      unawaited(_seekToPosition(Duration(milliseconds: pending), exact: true));
+      _showHudHint('已续播至 ${formatPlaybackTime(pending)}');
+    }
+  }
+
+  Future<void> _readMediaProperty({required bool chapters}) async {
+    if (_isDisposing || !mounted || _isNativeEdrActive) return;
+    final platform = _player?.platform;
+    if (platform is! NativePlayer || platform.disposed) return;
+    final token = _openMediaToken;
+    final query = chapters ? _chapterQuery : _hwdecQuery;
+    final firstRead = query.token != token;
+    if (!firstRead && !query.retry) return;
+
+    // Mark in flight before awaiting. Only an inconclusive first read gets a retry.
+    void markQuery({required bool retry}) {
+      if (chapters) {
+        _chapterQuery = (token: token, retry: retry);
+      } else {
+        _hwdecQuery = (token: token, retry: retry);
+      }
+    }
+
+    markQuery(retry: false);
+    final name = chapters ? 'chapter-list' : 'hwdec-current';
+    String? raw;
+    try {
+      raw = await platform.getProperty(name);
+    } on AssertionError catch (error) {
+      if (!_isDisposing && mounted) debugPrint('[PlayerPage] $name: ${error.runtimeType}');
+    } on Exception catch (error) {
+      debugPrint('[PlayerPage] $name: ${error.runtimeType}');
+    }
+    if (_isDisposing || !mounted || platform.disposed || token != _openMediaToken ||
+        _isNativeEdrActive || (!widget.isLiveMode && _isResolving)) {
+      return;
+    }
+    if (chapters) {
+      final parsed = MediaChapter.parseMpvChapterList(raw);
+      if (parsed.isEmpty && firstRead) markQuery(retry: true);
+      if (parsed.isNotEmpty) _chapters.value = parsed;
+    } else {
+      final backend = raw?.trim().toLowerCase() ?? '';
+      if (firstRead && (backend.isEmpty || backend == 'auto')) markQuery(retry: true);
+      if (raw == null) return;
+      final badge = MpvNativeConfig.formatHwdecBadge(backend);
+      if (_hwdecBadge != badge) setState(() => _hwdecBadge = badge);
+    }
+  }
+
+  void _onDuration(Duration duration) {
+    _duration = duration;
+    _publishProgress();
+    if (duration.inMilliseconds <= 0) return;
+    _hasReceivedValidPlayback = true;
+    if (!widget.isLiveMode && !_isResolving) {
+      _applyInitialPosition(duration.inMilliseconds);
+      if (_chapterQuery.token != _openMediaToken) {
+        unawaited(_readMediaProperty(chapters: true));
+      }
+    }
+  }
+
   void _onPosition(Duration pos) {
     _position = pos;
+    if (!widget.isLiveMode && !_isResolving && _hasNextEpisode) {
+      final ms = pos.inMilliseconds;
+      final duration = _duration.inMilliseconds;
+      if (NextEpisodePrefetchState.shouldStartPrefetch(
+        positionMs: ms,
+        durationMs: duration,
+        hasNextEpisode: true,
+        alreadyStartedForCurrent: _prefetchedNextForCurrentEpisode,
+      )) {
+        _prefetchedNextForCurrentEpisode = true;
+        unawaited(_prefetchNextEpisode());
+      }
+      if (SkipIntroOutroPlanner.shouldTriggerOutroCountdown(
+        outroSec: _outroSkipSec,
+        positionMs: ms,
+        durationMs: duration,
+        hasNextEpisode: true,
+        alreadyTriggeredForEpisode: _triggeredOutroForEpisode,
+      )) {
+        _triggeredOutroForEpisode = true;
+        _startNextEpisodeCountdown();
+      }
+    }
     if (pos.inMilliseconds > 500) {
+      if (_hwdecQuery.retry && _hwdecQuery.token == _openMediaToken) {
+        unawaited(_readMediaProperty(chapters: false));
+      }
+      if (_chapterQuery.retry && _chapterQuery.token == _openMediaToken && !widget.isLiveMode) {
+        unawaited(_readMediaProperty(chapters: true));
+      }
       _hasReceivedValidPlayback = true;
       _liveConnectWatchdog?.cancel();
     }
@@ -931,6 +1164,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       player.stream.playing.listen((playing) {
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (_useAudioFocus && playing && !_isPlaying) {
+          unawaited(_deviceControls.requestAudioFocus());
+        }
         _playing.value = playing;
       }),
     );
@@ -959,27 +1195,15 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       player.stream.position.listen((pos) {
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!widget.isLiveMode && _isResolving) return;
         _onPosition(pos);
       }),
     );
     _subs.add(
       player.stream.duration.listen((dur) {
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
-        if (dur.inMilliseconds > 0) {
-          _hasReceivedValidPlayback = true;
-        }
-        _duration = dur;
-        _publishProgress();
-        if (_pendingSeekMs > 0 && dur.inMilliseconds > 0) {
-          final seekMs = _pendingSeekMs;
-          _pendingSeekMs = 0;
-          if (seekMs > 2000 && seekMs < dur.inMilliseconds - 3000) {
-            final target = Duration(milliseconds: seekMs);
-            _streamErrorSelfHeal.reanchor(target);
-            player.seek(target);
-            _showHudHint('已续播至 ${formatPlaybackTime(target.inMilliseconds)}');
-          }
-        }
+        if (!widget.isLiveMode && _isResolving) return;
+        _onDuration(dur);
       }),
     );
     _subs.add(
@@ -990,20 +1214,22 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.completed.listen((completed) {
-        if (_isDisposing || !mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
-          return;
-        }
-        if (_hasNextEpisode) {
-          _playEpisode(_episodeIndex + 1, seekMs: 0);
-        }
+        if (_isDisposing || !mounted || _isNativeEdrActive || widget.isLiveMode) return;
+        _onCompletionChanged(completed);
       }),
     );
     _subs.add(
       player.stream.videoParams.listen((vp) {
         if (_isDisposing || !mounted) return;
-        if (widget.isLiveMode && (vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
-          _hasReceivedValidPlayback = true;
-          _liveConnectWatchdog?.cancel();
+        if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
+          unawaited(_readMediaProperty(chapters: false));
+          if (!widget.isLiveMode && _chapterQuery.retry && _chapterQuery.token == _openMediaToken) {
+            unawaited(_readMediaProperty(chapters: true));
+          }
+          if (widget.isLiveMode) {
+            _hasReceivedValidPlayback = true;
+            _liveConnectWatchdog?.cancel();
+          }
         }
         _mpvColorMatrix = vp.colormatrix;
         _mpvColorLevels = vp.colorlevels;
@@ -1067,7 +1293,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isDisposing || !mounted || call.method != 'onState') return;
     final args = call.arguments;
     if (args is! Map) return;
-    if (!_isNativeEdrActive) return;
+    if (!_isNativeEdrActive || _isResolving) return;
 
     final failed = args['failed'] == true;
     final completed = args['completed'] == true;
@@ -1090,20 +1316,20 @@ class _PlayerPageState extends State<PlayerPage> {
 
     _playing.value = playing;
     _isBuffering = buffering;
-    if (posMs >= 0) _position = Duration(milliseconds: posMs);
-    if (durMs > 0) _duration = Duration(milliseconds: durMs);
-    _publishProgress();
+    if (durMs > 0) {
+      _duration = Duration(milliseconds: durMs);
+      _applyInitialPosition(durMs);
+    }
+    if (posMs >= 0) _onPosition(Duration(milliseconds: posMs));
     _publishBufferStatus();
 
-    if (completed && !widget.isLiveMode && _hasNextEpisode) {
-      _playEpisode(_episodeIndex + 1, seekMs: 0);
-    }
+    _onCompletionChanged(completed);
   }
 
   Future<void> _disposeNativeEdrPlayer() async {
     _nativeEdrTimeoutTimer?.cancel();
     _nativeEdrTimeoutTimer = null;
-    if (!_isApple) return;
+    if (!_isApple || widget.testDisableNativePlayer) return;
     try {
       await _nativeEdrChannel.invokeMethod<void>('dispose');
     } catch (e) {
@@ -1384,8 +1610,9 @@ class _PlayerPageState extends State<PlayerPage> {
     await _player?.playOrPause();
   }
 
-  Future<void> _seekToPosition(Duration target) async {
+  Future<void> _seekToPosition(Duration target, {bool exact = false}) async {
     if (_isDisposing || !mounted) return;
+    _cancelNextEpisodeCountdown();
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>(
@@ -1398,12 +1625,39 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     _streamErrorSelfHeal.reanchor(target);
-    await _player?.seek(target);
+    final platform = _player?.platform;
+    if (exact && platform is NativePlayer) {
+      if (platform.disposed) return;
+      final token = _openMediaToken;
+      try {
+        await platform.command(MpvNativeConfig.buildSeekCommand(target, exact: true));
+        return;
+      } on AssertionError catch (error) {
+        if (platform.disposed) return;
+        debugPrint('[PlayerPage] exact seek: ${error.runtimeType}');
+      } on Exception catch (error) {
+        debugPrint('[PlayerPage] exact seek: ${error.runtimeType}');
+      }
+      if (_isDisposing || !mounted || platform.disposed || token != _openMediaToken) {
+        return;
+      }
+    }
+    try {
+      await _player?.seek(target);
+    } on AssertionError {
+      if (!_isDisposing && mounted && !(platform is NativePlayer && platform.disposed)) {
+        rethrow;
+      }
+    }
   }
 
   Future<void> _setPlaybackRate(double rate) async {
     if (_isDisposing || !mounted) return;
     setState(() => _speed = rate);
+    await _applyPlaybackRate(rate);
+  }
+
+  Future<void> _applyPlaybackRate(double rate) async {
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setSpeed', {'speed': rate});
@@ -1638,6 +1892,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final targetPosMs = resumePosMs > 2000 ? resumePosMs : _pendingSeekMs;
     final preferredLabel = _qualityLabel;
     _isRefreshingDirectLink = true;
+    _cancelNextEpisodeCountdown();
     _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
@@ -1734,6 +1989,14 @@ class _PlayerPageState extends State<PlayerPage> {
   void dispose() {
     CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'dispose');
     _isDisposing = true;
+    _nextEpisodePrefetch.clear();
+    _nextEpisodeCountdownTimer?.cancel();
+    _lockOverlayTimer?.cancel();
+    _liveDigitBuffer.dispose();
+    if (_useAudioFocus) {
+      _deviceControls.setAudioFocusLostHandler(null);
+      unawaited(_deviceControls.abandonAudioFocus());
+    }
     ++_loadSeq;
     _statsTimer?.cancel();
     _statsTimer = null;
@@ -1757,6 +2020,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final player = _player;
     _player = null;
     _videoController = null;
+    _chapters.dispose();
     _timeline.dispose();
     _bufferStatus.dispose();
     _telemetry.dispose();
@@ -1860,15 +2124,31 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _loadCurrentMedia() async {
     if (_isDisposing || !mounted) return;
+    _cancelNextEpisodeCountdown();
     if (widget.isLiveMode) {
       await _loadCurrentLiveChannel();
       return;
     }
 
+    _heldSeekMs = null;
+    _appliedIntroSkipForEpisode = false;
+    _triggeredOutroForEpisode = false;
+    _wasCompleted = false;
+    _prefetchedNextForCurrentEpisode = false;
+    _chapters.value = const [];
+    _hwdecBadge = null;
     final seq = ++_loadSeq;
     _directLinkRefreshGuard.reset();
     _isRefreshingDirectLink = false;
     final ep = _currentEpisode;
+    final cached = ep == null
+        ? null
+        : _nextEpisodePrefetch.takeIfMatches(
+            routeIndex: _routeIndex,
+            episodeIndex: _episodeIndex,
+            episodeUrl: ep.url,
+          );
+    if (cached == null) _nextEpisodePrefetch.clear();
     if (ep == null) {
       if (_tryAutoSwitchNextVodRoute()) return;
       _streamErrorSelfHeal.clear();
@@ -1910,7 +2190,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isDisposing || !mounted || seq != _loadSeq) return;
 
     try {
-      final stream = await widget.sourceManager.resolveEpisodeStream(
+      final stream = cached ?? await widget.sourceManager.resolveEpisodeStream(
         ep,
         siteKey: widget.vod?.siteKey,
         playFlag: _currentSource?.name,
@@ -1984,6 +2264,9 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     if (_isDisposing || !mounted) return;
     if (index < 0 || index >= _variants.length) return;
+    _cancelNextEpisodeCountdown();
+    _chapters.value = const [];
+    _hwdecBadge = null;
     final activeSeq = seq ?? ++_loadSeq;
     _statsTimer?.cancel();
     final variant = _variants[index];
@@ -2340,6 +2623,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _directLinkRefreshGuard.reset();
       _persistWatchProgress();
     }
+    _nextEpisodePrefetch.clear();
     final nextSource = vod.playSources[nextRouteIndex];
     final nextEpIdx = nextSource.episodes.isEmpty
         ? 0
@@ -2374,6 +2658,8 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isDisposing || !mounted) return;
     final seq = ++_loadSeq;
     _liveConnectWatchdog?.cancel();
+    _openMediaToken++;
+    _hwdecBadge = null;
     final ch = _currentLiveChannel;
     if (ch == null || ch.urls.isEmpty) {
       _streamErrorSelfHeal.clear();
@@ -2547,6 +2833,7 @@ class _PlayerPageState extends State<PlayerPage> {
   // ---------------------------------------------------------------------------
 
   void _wakeOsd() {
+    if (_isScreenLocked) return;
     if (!_showOsd) {
       setState(() => _showOsd = true);
     }
@@ -2576,7 +2863,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _hideOsdAndRestoreFocus() {
     _osdTimer?.cancel();
-    if (_showOsd) {
+    if (_osdVisible) {
       setState(() => _showOsd = false);
     }
     if (mounted && _keyboardFocusNode.canRequestFocus) {
@@ -2607,8 +2894,9 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _seekRelative(int deltaSeconds) {
     if (widget.isLiveMode || _duration.inMilliseconds <= 0) return;
-    final nextMs = (_position.inMilliseconds + deltaSeconds * 1000)
+    final nextMs = ((_heldSeekMs ?? _position.inMilliseconds) + deltaSeconds * 1000)
         .clamp(0, _duration.inMilliseconds);
+    if (_heldSeekMs != null) _heldSeekMs = nextMs;
     unawaited(_seekToPosition(Duration(milliseconds: nextMs)));
     _showHudHint(deltaSeconds > 0 ? '+${deltaSeconds}s' : '${deltaSeconds}s');
     _wakeOsd();
@@ -2642,6 +2930,21 @@ class _PlayerPageState extends State<PlayerPage> {
       delta: delta,
     );
     if (next == null) return;
+    _liveDigitBuffer.clear();
+    _switchLiveChannel(next);
+  }
+
+  void _selectLiveNumber(int number) {
+    if (_errorMessage.isNotEmpty || _osdChildFocused) return;
+    final next = LiveChannelNavigator.findByChannelNumber(widget.liveGroups, number);
+    if (next == null) {
+      _showHudHint('未找到频道 $number');
+      return;
+    }
+    _switchLiveChannel(next, immediate: true);
+  }
+
+  void _switchLiveChannel(LiveChannelPosition next, {bool immediate = false}) {
     // Immediately invalidate any in-flight live load / timeout watchdog so a
     // previous dead line cannot fire during the 180ms zap debounce window and
     // cross-talk into the newly selected channel.
@@ -2655,6 +2958,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _errorMessage = '';
     });
     _showHudHint(next.hudLabel);
+    if (immediate) {
+      _liveZapDebouncer.cancel();
+      unawaited(_loadCurrentLiveChannel());
+      return;
+    }
     _liveZapDebouncer.schedule(() {
       if (!mounted) return;
       unawaited(_loadCurrentLiveChannel());
@@ -2695,8 +3003,14 @@ class _PlayerPageState extends State<PlayerPage> {
     final errorVisible = _errorMessage.isNotEmpty;
     if (errorVisible && !_wasErrorVisible) {
       _wasErrorVisible = true;
+      _isScreenLocked = false;
+      _lockOverlayTimer?.cancel();
+      _nextEpisodeCountdownTimer?.cancel();
+      _nextEpisodeCountdownSec = 0;
       _osdTimer?.cancel();
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _errorMessage.isEmpty) return;
+        _liveDigitBuffer.clear();
         _focusErrorPrimaryButton();
       });
     } else if (!errorVisible && _wasErrorVisible) {
@@ -2722,8 +3036,18 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    final horizontal =
+        key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight;
+    if (event is KeyUpEvent && horizontal) {
+      _seekAccelerator.reset();
+      _heldSeekMs = null;
+    }
+    final repeat = event is KeyRepeatEvent;
+    if (event is! KeyDownEvent && !(repeat && horizontal && !widget.isLiveMode)) {
+      return KeyEventResult.ignored;
+    }
+    if (_isScreenLocked) return KeyEventResult.handled;
     final errorVisible = _errorMessage.isNotEmpty;
     final isBackKey = key == LogicalKeyboardKey.escape ||
         key == LogicalKeyboardKey.browserBack ||
@@ -2739,6 +3063,8 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isModalSheetOpen || _isLiveDrawerOpen) {
       return KeyEventResult.ignored;
     }
+
+    if (repeat && errorVisible) return KeyEventResult.ignored;
 
     // Error overlay active (both VOD & Live): NEVER swallow D-Pad navigation,
     // select/enter activation, or menu key. Back still exits cleanly, Menu
@@ -2783,6 +3109,40 @@ class _PlayerPageState extends State<PlayerPage> {
     final focusedOnOsdChild = _showOsd &&
         FocusManager.instance.primaryFocus != null &&
         FocusManager.instance.primaryFocus != _keyboardFocusNode;
+
+    if (_nextEpisodeCountdownSec > 0) {
+      if (isBackKey) {
+        _cancelNextEpisodeCountdown();
+        return KeyEventResult.handled;
+      }
+      if (isTvActivateKey(key)) {
+        _playEpisode(_episodeIndex + 1);
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (!focusedOnOsdChild && widget.isLiveMode) {
+      if (_liveDigitBuffer.hasDigits && isBackKey) {
+        _liveDigitBuffer.clear();
+        return KeyEventResult.handled;
+      }
+      if (_liveDigitBuffer.hasDigits && isTvActivateKey(key)) {
+        _liveDigitBuffer.commitNow();
+        return KeyEventResult.handled;
+      }
+      final digit = LiveChannelNavigator.digitFromKey(key);
+      if (digit != null) {
+        _liveDigitBuffer.pushDigit(digit);
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (!widget.isLiveMode &&
+        !focusedOnOsdChild &&
+        _isDesktop &&
+        _handleDesktopShortcut(key)) {
+      return KeyEventResult.handled;
+    }
 
     if (widget.isLiveMode) {
       final action = LiveChannelNavigator.routeLiveKey(
@@ -2863,12 +3223,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _wakeOsd();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowLeft) {
-      _seekRelative(-10);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      _seekRelative(10);
+    if (horizontal) {
+      // Repeats can arrive faster than the decoder reports the previous seek.
+      if (!repeat) _heldSeekMs = _position.inMilliseconds;
+      final step = _seekAccelerator.nextStepSeconds(isRepeat: repeat);
+      _seekRelative(key == LogicalKeyboardKey.arrowLeft ? -step : step);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
@@ -2902,19 +3261,84 @@ class _PlayerPageState extends State<PlayerPage> {
   // Track, Speed, Aspect & Drawer Modals
   // ---------------------------------------------------------------------------
 
+  List<AudioTrack> get _audioTracks =>
+      _player?.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList() ??
+      const [];
+
+  List<SubtitleTrack> get _subtitleTracks =>
+      _player?.state.tracks.subtitle
+          .where((t) => t.id != 'auto' && t.id != 'no')
+          .toList() ??
+      const [];
+
+  void _selectAudioTrackByUser(AudioTrack track) {
+    _autoSelectedAudioOpenToken = _openMediaToken;
+    unawaited(_player?.setAudioTrack(track));
+    final lang = SubtitleSupport.canonicalLanguageTag(
+      language: track.language,
+      title: track.title,
+    );
+    if (lang.isNotEmpty && widget.sourceManager.storage.isInitialized) {
+      _preferredAudioLang = lang;
+      unawaited(widget.sourceManager.storage.setPreferredAudioLang(lang));
+    }
+  }
+
+  bool _handleDesktopShortcut(LogicalKeyboardKey key) {
+    if (key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight) {
+      final up = key == LogicalKeyboardKey.bracketRight;
+      final rate = up
+          ? _speedOptions.firstWhere((r) => r > _speed, orElse: () => _speedOptions.last)
+          : _speedOptions.lastWhere((r) => r < _speed, orElse: () => _speedOptions.first);
+      unawaited(_setPlaybackRate(rate));
+      _showHudHint('倍速 ${rate}x');
+      return true;
+    }
+    if (_isNativeEdrActive) return false;
+    if (key == LogicalKeyboardKey.keyZ || key == LogicalKeyboardKey.keyX) {
+      _setSubtitleDelay(_subtitleDelaySec + (key == LogicalKeyboardKey.keyX ? 0.5 : -0.5));
+      _showHudHint('字幕延迟 ${_subtitleDelaySec.toStringAsFixed(1)}s');
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyA) {
+      final tracks = _audioTracks;
+      if (tracks.isEmpty) {
+        _showHudHint('无可用音轨');
+      } else {
+        final id = _player?.state.track.audio.id;
+        final next = tracks[(tracks.indexWhere((t) => t.id == id) + 1) % tracks.length];
+        _selectAudioTrackByUser(next);
+        _showHudHint('音轨 ${_formatAudioTrackLabel(next)}');
+      }
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyS) {
+      final tracks = _subtitleTracks;
+      if (tracks.isEmpty) {
+        _showHudHint('无可用字幕轨');
+        return true;
+      }
+      final id = _userDisabledSubtitles
+          ? null
+          : _activeSubtitleTrackId ?? _player?.state.track.subtitle.id;
+      final next = tracks.indexWhere((t) => t.id == id) + 1;
+      if (next == tracks.length) {
+        _disableSubtitlesByUser();
+        _showHudHint('字幕已关闭');
+      } else {
+        _selectSubtitleTrackByUser(tracks[next]);
+        _showHudHint('字幕 ${_formatSubtitleTrackLabel(tracks[next])}');
+      }
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _showTracksDialog() async {
     if (_isModalSheetOpen) return;
     final player = _player;
-    final audioTracks = player == null
-        ? const <AudioTrack>[]
-        : player.state.tracks.audio
-            .where((t) => t.id != 'auto' && t.id != 'no')
-            .toList();
-    final subTracks = player == null
-        ? const <SubtitleTrack>[]
-        : player.state.tracks.subtitle
-            .where((t) => t.id != 'auto' && t.id != 'no')
-            .toList();
+    final audioTracks = _audioTracks;
+    final subTracks = _subtitleTracks;
     final activeAudio = player?.state.track.audio;
     final activeSub = player?.state.track.subtitle;
     final effectiveSubId =
@@ -3055,12 +3479,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                   backgroundColor: CupoColors.surfaceElevated,
                                   onSelect: () {
                                     if (_isDisposing || !mounted) return;
-                                    _player?.setAudioTrack(audioTracks[i]);
-                                    final lang = SubtitleSupport.canonicalLanguageTag(language: audioTracks[i].language, title: audioTracks[i].title);
-                                    if (lang.isNotEmpty && widget.sourceManager.storage.isInitialized) {
-                                      _preferredAudioLang = lang;
-                                      unawaited(widget.sourceManager.storage.setPreferredAudioLang(lang));
-                                    }
+                                    _selectAudioTrackByUser(audioTracks[i]);
                                     Navigator.of(ctx).pop();
                                   },
                                 ),
@@ -3195,6 +3614,55 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  Widget _skipControls(BuildContext sheetContext) {
+    final storage = widget.sourceManager.storage;
+    final key = widget.vod!.vodKey;
+    Widget pill(String label, VoidCallback save) => CupoFocusPill(
+      label: label,
+      selected: false,
+      backgroundColor: CupoColors.surfaceElevated,
+      onSelect: () {
+        save();
+        Navigator.of(sheetContext).pop();
+      },
+    );
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        const Text('片头/片尾跳过', style: TextStyle(color: CupoColors.textSecondary)),
+        pill(
+          _introSkipSec == 0 ? '设片头' : '片头 ${formatPlaybackTime(_introSkipSec * 1000)}',
+          () {
+            setState(() => _introSkipSec = _position.inSeconds.clamp(1, 600));
+            unawaited(storage.setVodSkipSettings(key, introSec: _introSkipSec));
+            _showHudHint('片头 ${formatPlaybackTime(_introSkipSec * 1000)}');
+          },
+        ),
+        pill(
+          _outroSkipSec == 0 ? '设片尾' : '片尾 ${formatPlaybackTime(_outroSkipSec * 1000)}',
+          () {
+            if (_duration.inMilliseconds <= 0) {
+              _showHudHint('请等待视频时长加载');
+              return;
+            }
+            setState(() => _outroSkipSec = (_duration - _position).inSeconds.clamp(1, 600));
+            unawaited(storage.setVodSkipSettings(key, outroSec: _outroSkipSec));
+            _showHudHint('片尾 ${formatPlaybackTime(_outroSkipSec * 1000)}');
+          },
+        ),
+        if (_introSkipSec > 0 || _outroSkipSec > 0)
+          pill('清除', () {
+            setState(() => _introSkipSec = _outroSkipSec = 0);
+            _cancelNextEpisodeCountdown();
+            unawaited(storage.clearVodSkipSettings(key));
+            _showHudHint('已清除片头片尾设置');
+          }),
+      ],
+    );
+  }
+
   Future<void> _showSpeedSheet() async {
     if (_isModalSheetOpen) return;
     _isModalSheetOpen = true;
@@ -3202,8 +3670,9 @@ class _PlayerPageState extends State<PlayerPage> {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
+        isScrollControlled: true,
         builder: (ctx) => SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -3239,6 +3708,10 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                   ],
                 ),
+                if (!widget.isLiveMode && widget.vod != null) ...[
+                  const SizedBox(height: 12),
+                  _skipControls(ctx),
+                ],
               ],
             ),
           ),
@@ -3502,15 +3975,25 @@ class _PlayerPageState extends State<PlayerPage> {
           expand: false,
           initialChildSize: isCompactHeight ? 0.82 : 0.62,
           maxChildSize: 0.9,
-          builder: (_, scrollCtrl) => PlayerEpisodeSheet(
-            source: src,
-            currentEpisodeIndex: _episodeIndex,
-            scrollController: scrollCtrl,
-            onSelectEpisode: (idx) {
-              Navigator.of(ctx).pop();
-              if (!mounted) return;
-              _playEpisode(idx, seekMs: 0);
-            },
+          builder: (_, scrollCtrl) => ValueListenableBuilder(
+            valueListenable: _chapters,
+            builder: (_, chapters, _) => PlayerEpisodeSheet(
+              source: src,
+              currentEpisodeIndex: _episodeIndex,
+              scrollController: scrollCtrl,
+              chapters: chapters,
+              onSelectChapter: (chapter) {
+                Navigator.of(ctx).pop();
+                unawaited(
+                  _seekToPosition(Duration(milliseconds: chapter.startMs), exact: true),
+                );
+              },
+              onSelectEpisode: (idx) {
+                Navigator.of(ctx).pop();
+                if (!mounted) return;
+                _playEpisode(idx, seekMs: 0);
+              },
+            ),
           ),
         ),
       );
@@ -3745,10 +4228,20 @@ class _PlayerPageState extends State<PlayerPage> {
         widget.isLiveMode && _showOsd && _osdChildFocused && !errorVisible;
 
     return PopScope(
-      canPop: !interceptBackToHideLiveOsd,
+      canPop:
+          !interceptBackToHideLiveOsd &&
+          !_liveDigitBuffer.hasDigits &&
+          _nextEpisodeCountdownSec == 0 &&
+          !_isScreenLocked,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (interceptBackToHideLiveOsd) {
+        if (_isScreenLocked) {
+          _toggleUnlockButton();
+        } else if (_liveDigitBuffer.hasDigits) {
+          _liveDigitBuffer.clear();
+        } else if (_nextEpisodeCountdownSec > 0) {
+          _cancelNextEpisodeCountdown();
+        } else if (interceptBackToHideLiveOsd) {
           _hideOsdAndRestoreFocus();
         }
       },
@@ -3785,7 +4278,17 @@ class _PlayerPageState extends State<PlayerPage> {
                 // mobile/tablet left-half brightness & right-half volume swipe)
                 Positioned.fill(
                   child: PlayerTouchGestureLayer.realtime(
-                    onTap: _toggleOsd,
+                    locked: _isScreenLocked,
+                    onTap: _isScreenLocked ? _toggleUnlockButton : _toggleOsd,
+                    allowLongPressSpeed: !widget.isLiveMode,
+                    onLongPressSpeedStart: () {
+                      _speedBeforeLongPress = _speed;
+                      unawaited(_applyPlaybackRate(2.0));
+                    },
+                    onLongPressSpeedEnd: () {
+                      unawaited(_applyPlaybackRate(_speedBeforeLongPress ?? _speed));
+                      _speedBeforeLongPress = null;
+                    },
                     onDoubleTapDown: (details) {
                       final dx = details.localPosition.dx;
                       if (dx < screenW * 0.32) {
@@ -3799,8 +4302,9 @@ class _PlayerPageState extends State<PlayerPage> {
                     },
                     allowHorizontalSeek: !widget.isLiveMode,
                     readProgress: () => (_position, _duration),
+                    onHorizontalSeekStart: _cancelNextEpisodeCountdown,
                     onHorizontalSeekCommit: (target) {
-                      unawaited(_seekToPosition(target));
+                      unawaited(_seekToPosition(target, exact: true));
                     },
                   ),
                 ),
@@ -3885,6 +4389,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   skipTraversal: true,
                   onFocusChange: (hasFocus) {
                     if (_osdChildFocused != hasFocus && mounted) {
+                      if (hasFocus) _liveDigitBuffer.clear();
                       setState(() => _osdChildFocused = hasFocus);
                     }
                   },
@@ -3907,9 +4412,42 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
 
+                if (CupoDeviceProfile.isMobileTouch(context) && !errorVisible)
+                  _buildLockButton(),
+                if (_nextEpisodeCountdownSec > 0 && !errorVisible)
+                  IgnorePointer(
+                    ignoring: _isScreenLocked,
+                    child: _buildNextEpisodeCountdown(),
+                  ),
+
                 // Error / Cloud Auth Required overlay (topmost Z-layer with
                 // isolated FocusScope and high-contrast TV action buttons)
                 if (errorVisible) _buildErrorOverlay(),
+                if (_liveDigitBuffer.hasDigits)
+                  IgnorePointer(
+                    child: SafeArea(
+                      minimum: const EdgeInsets.all(20),
+                      child: Align(
+                        alignment: Alignment.topRight,
+                        child: Container(
+                          key: const Key('player_live_digit_osd'),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: Colors.black87,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            'CH ${_liveDigitBuffer.digits}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 24,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -4157,6 +4695,97 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  void _toggleUnlockButton() {
+    _lockOverlayTimer?.cancel();
+    setState(() => _showLockOverlayButton = !_showLockOverlayButton);
+    if (_showLockOverlayButton) {
+      _lockOverlayTimer = Timer(const Duration(seconds: 3), () {
+        if (_isDisposing || !mounted) return;
+        setState(() => _showLockOverlayButton = false);
+      });
+    }
+  }
+
+  void _toggleScreenLock() {
+    _lockOverlayTimer?.cancel();
+    setState(() {
+      _isScreenLocked = !_isScreenLocked;
+      _showLockOverlayButton = false;
+    });
+    if (_isScreenLocked) {
+      _hideOsdAndRestoreFocus();
+      _toggleUnlockButton();
+    } else {
+      _wakeOsd();
+    }
+  }
+
+  Widget _buildLockButton() {
+    final visible = _isScreenLocked ? _showLockOverlayButton : _showOsd;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SafeArea(
+        minimum: const EdgeInsets.only(left: 12),
+        child: IgnorePointer(
+          ignoring: !visible,
+          child: AnimatedOpacity(
+            opacity: visible ? 1 : 0,
+            duration: const Duration(milliseconds: 180),
+            child: IconButton(
+              key: Key(_isScreenLocked ? 'player_unlock_btn' : 'player_lock_btn'),
+              tooltip: _isScreenLocked ? '解锁' : '锁屏',
+              style: IconButton.styleFrom(backgroundColor: Colors.black54),
+              icon: Icon(
+                _isScreenLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
+                color: Colors.white,
+                size: 20,
+              ),
+              onPressed: _toggleScreenLock,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNextEpisodeCountdown() {
+    final nextEp = _currentSource!.episodes[_episodeIndex + 1];
+    return SafeArea(
+      minimum: EdgeInsets.fromLTRB(12, 8, 16, _showOsd ? 132 : 16),
+      child: Align(
+        alignment: Alignment.bottomRight,
+        child: Material(
+          color: const Color(0xDC161923),
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 12, right: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    '${_nextEpisodeCountdownSec}s 后播放下一集：${nextEp.name}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13, color: Colors.white),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _playEpisode(_episodeIndex + 1),
+                  child: const Text('立即播放', style: TextStyle(color: CupoColors.gold)),
+                ),
+                TextButton(
+                  onPressed: _cancelNextEpisodeCountdown,
+                  child: const Text('取消', style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildTopBar() {
     return Container(
       decoration: const BoxDecoration(
@@ -4228,6 +4857,15 @@ class _PlayerPageState extends State<PlayerPage> {
                   );
                 },
               ),
+              if (_hwdecBadge != null && !_isNativeEdrActive)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Text(
+                    _hwdecBadge!,
+                    key: const Key('player_hwdec_badge'),
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                ),
               if (_qualityLabel.isNotEmpty)
                 InkWell(
                   onTap: _canSwitchQualityOrRoute
@@ -4321,6 +4959,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                 .toDouble()
                                 .clamp(0.0, totalMs),
                             onChangeStart: (v) {
+                              _cancelNextEpisodeCountdown();
                               _isDraggingSlider = true;
                               _dragSliderMs = v;
                               _publishProgress();
@@ -4335,7 +4974,9 @@ class _PlayerPageState extends State<PlayerPage> {
                               _publishProgress();
                               unawaited(
                                 _seekToPosition(
-                                    Duration(milliseconds: v.round())),
+                                  Duration(milliseconds: v.round()),
+                                  exact: true,
+                                ),
                               );
                               _scheduleOsdAutoHide();
                             },

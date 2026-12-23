@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/vod_item.dart';
+import '../../core/player/mpv_error_classifier.dart';
 import '../theme/cupo_theme.dart';
 import 'tv_focusable.dart';
 
@@ -498,12 +499,16 @@ class PlayerEpisodeSheet extends StatelessWidget {
     required this.source,
     required this.currentEpisodeIndex,
     required this.onSelectEpisode,
+    this.chapters = const [],
+    this.onSelectChapter,
     this.scrollController,
   });
 
   final PlaySource source;
   final int currentEpisodeIndex;
   final ValueChanged<int> onSelectEpisode;
+  final List<MediaChapter> chapters;
+  final ValueChanged<MediaChapter>? onSelectChapter;
   final ScrollController? scrollController;
 
   @override
@@ -527,6 +532,34 @@ class PlayerEpisodeSheet extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (chapters.isNotEmpty && onSelectChapter != null)
+              SizedBox(
+                height: 48,
+                child: Row(
+                  children: [
+                    Text(
+                      '章节（${chapters.length}）',
+                      style: const TextStyle(color: CupoColors.textSecondary),
+                    ),
+                    Expanded(
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: chapters.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
+                        itemBuilder: (_, i) => Center(
+                          child: CupoFocusPill(
+                            label:
+                                '${formatPlaybackTime(chapters[i].startMs)} · ${chapters[i].title}',
+                            selected: false,
+                            backgroundColor: CupoColors.surfaceElevated,
+                            onSelect: () => onSelectChapter!(chapters[i]),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Text(
               '选集 · ${source.name}（共 ${episodes.length} 集）',
               maxLines: 1,

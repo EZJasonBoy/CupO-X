@@ -15,6 +15,39 @@ class PlayerDeviceControls {
 
   final MethodChannel _channel;
 
+  Future<bool> requestAudioFocus() async {
+    try {
+      return await _channel.invokeMethod<bool>('requestAudioFocus') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<void> abandonAudioFocus() async {
+    try {
+      await _channel.invokeMethod<void>('abandonAudioFocus');
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  void setAudioFocusLostHandler(void Function({required bool isTransient})? handler) {
+    _channel.setMethodCallHandler(
+      handler == null
+          ? null
+          : (call) async {
+              if (call.method == 'onAudioFocusLost') {
+                final args = call.arguments;
+                handler(isTransient: args is Map && args['transient'] == true);
+              }
+            },
+    );
+  }
+
   /// Prepares the native side for an active playback session (e.g. attaching
   /// a hidden `MPVolumeView` on iOS to suppress the system volume HUD).
   Future<void> beginSession() async {

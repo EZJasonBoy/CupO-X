@@ -1,5 +1,168 @@
+import 'dart:convert';
+
+class MediaChapter {
+  const MediaChapter({required this.index, required this.title, required this.startMs});
+
+  final int index;
+  final String title;
+  final int startMs;
+
+  static List<MediaChapter> parseMpvChapterList(String? rawJson) {
+    if (rawJson == null || rawJson.isEmpty) return const [];
+    final Object? data;
+    try {
+      data = jsonDecode(rawJson);
+    } on FormatException {
+      return const [];
+    }
+    if (data is! List) return const [];
+    final chapters = <MediaChapter>[];
+    for (final (i, entry) in data.indexed) {
+      if (entry is! Map) continue;
+      final seconds = entry['time'];
+      if (seconds is! num || seconds < 0 || !(seconds * 1000).isFinite) continue;
+      final title = entry['title'];
+      chapters.add(
+        MediaChapter(
+          index: i,
+          title: title is String && title.trim().isNotEmpty ? title.trim() : '章节 ${i + 1}',
+          startMs: (seconds * 1000).round(),
+        ),
+      );
+    }
+    chapters.sort(
+      (a, b) => a.startMs == b.startMs
+          ? a.index.compareTo(b.index)
+          : a.startMs.compareTo(b.startMs),
+    );
+    return chapters;
+  }
+}
+
+abstract final class SkipIntroOutroPlanner {
+  static int? resolveAutoIntroSeekMs({
+    required int introSec,
+    required int pendingSeekMs,
+    required int durationMs,
+  }) {
+    final introMs = introSec * 1000;
+    return introSec > 0 && pendingSeekMs <= 2000 && durationMs > introMs + 15000
+        ? introMs
+        : null;
+  }
+
+  static bool shouldTriggerOutroCountdown({
+    required int outroSec,
+    required int positionMs,
+    required int durationMs,
+    required bool hasNextEpisode,
+    required bool alreadyTriggeredForEpisode,
+  }) =>
+      hasNextEpisode &&
+      !alreadyTriggeredForEpisode &&
+      outroSec > 0 &&
+      durationMs > outroSec * 1000 + 15000 &&
+      positionMs >= durationMs - outroSec * 1000;
+}
+
+class NextEpisodePrefetchState<T> {
+  static bool shouldStartPrefetch({
+    required int positionMs,
+    required int durationMs,
+    required bool hasNextEpisode,
+    required bool alreadyStartedForCurrent,
+  }) =>
+      !alreadyStartedForCurrent &&
+      hasNextEpisode &&
+      durationMs >= 30000 &&
+      (durationMs - positionMs <= 150000 || positionMs * 100 >= durationMs * 85);
+
+  int _generation = 0;
+  (int, int, String)? _inFlightKey;
+  (int, int, String)? _cachedKey;
+  T? _cachedValue;
+
+  int? beginPrefetch({
+    required int routeIndex,
+    required int episodeIndex,
+    required String episodeUrl,
+  }) {
+    final key = (routeIndex, episodeIndex, episodeUrl);
+    if (key == _cachedKey || key == _inFlightKey) return null;
+    _inFlightKey = key;
+    return ++_generation;
+  }
+
+  bool completePrefetch({
+    required int generation,
+    required int routeIndex,
+    required int episodeIndex,
+    required String episodeUrl,
+    required T value,
+  }) {
+    final key = (routeIndex, episodeIndex, episodeUrl);
+    if (_generation != generation || key != _inFlightKey) return false;
+    _cachedKey = key;
+    _cachedValue = value;
+    _inFlightKey = null;
+    return true;
+  }
+
+  void failPrefetch({required int generation}) {
+    if (_generation == generation) _inFlightKey = null;
+  }
+
+  T? takeIfMatches({
+    required int routeIndex,
+    required int episodeIndex,
+    required String episodeUrl,
+  }) {
+    if (_cachedKey != (routeIndex, episodeIndex, episodeUrl)) return null;
+    final value = _cachedValue;
+    _cachedValue = null;
+    _cachedKey = null;
+    return value;
+  }
+
+  void clear() {
+    _generation++;
+    _inFlightKey = null;
+    _cachedKey = null;
+    _cachedValue = null;
+  }
+}
+
+class SeekRepeatAccelerator {
+  int _repeats = 0;
+
+  int nextStepSeconds({required bool isRepeat}) {
+    _repeats = isRepeat ? _repeats + 1 : 0;
+    return _repeats >= 10
+        ? 30
+        : _repeats >= 5
+        ? 20
+        : 10;
+  }
+
+  void reset() => _repeats = 0;
+}
+
 /// Shared native playback options for both VOD and live streams.
 abstract final class MpvNativeConfig {
+  static List<String> buildSeekCommand(Duration target, {required bool exact}) => [
+    'seek',
+    target.isNegative
+        ? '0.000'
+        : (target.inMicroseconds / Duration.microsecondsPerSecond).toStringAsFixed(3),
+    exact ? 'absolute+exact' : 'absolute+keyframes',
+  ];
+
+  static String formatHwdecBadge(String? hwdecCurrent) =>
+      switch (hwdecCurrent?.trim().toLowerCase()) {
+        null || '' || 'no' || 'none' || 'auto' => '软解',
+        _ => '硬解',
+      };
+
   static const List<String> defaultProtocolWhitelist = [
     'file',
     'http',

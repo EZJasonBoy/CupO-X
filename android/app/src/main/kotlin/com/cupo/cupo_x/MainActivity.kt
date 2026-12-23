@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -116,6 +118,10 @@ class MainActivity : FlutterActivity() {
         private const val JS_RUNTIME_CHANNEL = "com.cupo.x/js_runtime"
     }
 
+    private var playerControlsChannel: MethodChannel? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var audioFocusRequestObj: Any? = null
+    private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
     private var jsRuntime: CupoWebViewJsRuntime? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -166,9 +172,15 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PLAYER_CONTROLS_CHANNEL)
-            .setMethodCallHandler { call, result ->
+        playerControlsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PLAYER_CONTROLS_CHANNEL)
+        playerControlsChannel
+            ?.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "requestAudioFocus" -> result.success(requestPlaybackAudioFocus())
+                    "abandonAudioFocus" -> {
+                        abandonPlaybackAudioFocus()
+                        result.success(null)
+                    }
                     "beginSession", "endSession" -> result.success(null)
                     "getBrightness" -> result.success(readScreenBrightness())
                     "setBrightness" -> {
@@ -238,7 +250,51 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun requestPlaybackAudioFocus(): Boolean {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val listener = audioFocusListener ?: AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                mainHandler.post {
+                    playerControlsChannel?.invokeMethod(
+                        "onAudioFocusLost",
+                        mapOf("transient" to (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT))
+                    )
+                }
+            }
+        }.also { audioFocusListener = it }
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = audioFocusRequestObj as? AudioFocusRequest
+                ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build())
+                    .setOnAudioFocusChangeListener(listener, mainHandler)
+                    .build().also { audioFocusRequestObj = it }
+            audio.requestAudioFocus(request)
+        } else {
+            audio.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        }
+        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonPlaybackAudioFocus() {
+        val listener = audioFocusListener ?: return
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audio.abandonAudioFocusRequest(audioFocusRequestObj as AudioFocusRequest)
+        } else {
+            audio.abandonAudioFocus(listener)
+        }
+        audioFocusRequestObj = null
+        audioFocusListener = null
+    }
+
     override fun onDestroy() {
+        abandonPlaybackAudioFocus()
+        playerControlsChannel = null
         jsRuntime?.disposeAll()
         jsRuntime = null
         super.onDestroy()

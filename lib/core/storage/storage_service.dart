@@ -46,6 +46,7 @@ class StorageService {
   static const String _kDoubanScrapeEnabled = 'cupox.douban_scrape_enabled';
   static const String _kTmdbToken = 'cupox.tmdb_token';
   static const String _kHardwareDecode = 'cupox.player.hardware_decode';
+  static const _kVodSkipSettingsJson = 'cupox.player.vod_skip_settings_json';
   static const String _kDefaultSpeed = 'cupox.player.default_speed';
   static const String _kAspectRatioMode = 'cupox.player.aspect_ratio_mode';
   static const String _kPreferredAudioLang = 'cupox.player.preferred_audio_lang';
@@ -580,6 +581,41 @@ class StorageService {
   Future<void> setHardwareDecode(bool enabled) async {
     await _requirePrefs.setBool(_kHardwareDecode, enabled);
   }
+
+  Map<String, dynamic> _vodSkipSettings() {
+    final raw = _prefs?.getString(_kVodSkipSettingsJson);
+    if (raw == null) return {};
+    try {
+      final settings = jsonDecode(raw);
+      if (settings is Map<String, dynamic>) return settings;
+    } on FormatException {
+      return {};
+    }
+    return {};
+  }
+
+  ({int introSec, int outroSec}) getVodSkipSettings(String vodKey) {
+    final entry = _vodSkipSettings()[vodKey];
+    return (
+      introSec: (entry?['introSec'] as int?) ?? 0,
+      outroSec: (entry?['outroSec'] as int?) ?? 0,
+    );
+  }
+
+  Future<void> setVodSkipSettings(String vodKey, {int? introSec, int? outroSec}) async {
+    final settings = _vodSkipSettings();
+    final old = settings.remove(vodKey);
+    final intro = (introSec ?? old?['introSec'] as int? ?? 0).clamp(0, 600);
+    final outro = (outroSec ?? old?['outroSec'] as int? ?? 0).clamp(0, 600);
+    if (intro != 0 || outro != 0) {
+      settings[vodKey] = {'introSec': intro, 'outroSec': outro};
+      if (settings.length > 120) settings.remove(settings.keys.first);
+    }
+    await _requirePrefs.setString(_kVodSkipSettingsJson, jsonEncode(settings));
+  }
+
+  Future<void> clearVodSkipSettings(String vodKey) =>
+      setVodSkipSettings(vodKey, introSec: 0, outroSec: 0);
 
   double get defaultSpeed => _requirePrefs.getDouble(_kDefaultSpeed) ?? 1.0;
 

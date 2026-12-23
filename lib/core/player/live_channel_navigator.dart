@@ -44,6 +44,35 @@ class LiveChannelPosition {
 /// backup-line failover selection, and TV remote key routing (ensuring zero
 /// conflict when the channel drawer, error card, or OSD control has focus).
 abstract final class LiveChannelNavigator {
+  static int? digitFromKey(LogicalKeyboardKey key) {
+    final digit = key.keyId - LogicalKeyboardKey.digit0.keyId;
+    if (digit >= 0 && digit <= 9) return digit;
+    final pad = key.keyId - LogicalKeyboardKey.numpad0.keyId;
+    return pad >= 0 && pad <= 9 ? pad : null;
+  }
+
+  static LiveChannelPosition? findByChannelNumber(
+    List<LiveGroup> groups,
+    int channelNumber,
+  ) {
+    if (channelNumber < 1) return null;
+    var index = channelNumber - 1;
+    for (final (i, group) in groups.indexed) {
+      if (index < group.channels.length) {
+        return LiveChannelPosition(
+          groupIndex: i,
+          channelIndex: index,
+          flatIndex: channelNumber - 1,
+          totalCount: groups.fold(0, (count, g) => count + g.channels.length),
+          group: group,
+          channel: group.channels[index],
+        );
+      }
+      index -= group.channels.length;
+    }
+    return null;
+  }
+
   static List<LiveChannelPosition> flatten(List<LiveGroup> groups) {
     final flat =
         <({int gIdx, int cIdx, LiveGroup group, LiveChannel channel})>[];
@@ -237,6 +266,53 @@ abstract final class LiveChannelNavigator {
       return LiveRemoteAction.back;
     }
     return LiveRemoteAction.ignored;
+  }
+}
+
+class LiveDigitInputBuffer {
+  LiveDigitInputBuffer({
+    this.commitDelay = const Duration(milliseconds: 1200),
+    this.maxDigits = 4,
+    this.onCommit,
+    this.onChanged,
+  });
+
+  final Duration commitDelay;
+  final int maxDigits;
+  final ValueChanged<int>? onCommit;
+  final VoidCallback? onChanged;
+  Timer? _timer;
+  String _digits = '';
+  String get digits => _digits;
+  bool get hasDigits => _digits.isNotEmpty;
+
+  void pushDigit(int digit) {
+    if (digit < 0 || digit > 9) return;
+    if (_digits.length >= maxDigits) _digits = '';
+    _digits += digit.toString();
+    _timer?.cancel();
+    _timer = Timer(commitDelay, commitNow);
+    onChanged?.call();
+  }
+
+  int? commitNow() {
+    if (!hasDigits) return null;
+    final number = int.parse(_digits);
+    clear();
+    onCommit?.call(number);
+    return number;
+  }
+
+  void clear() {
+    _timer?.cancel();
+    if (!hasDigits) return;
+    _digits = '';
+    onChanged?.call();
+  }
+
+  void dispose() {
+    _timer?.cancel();
+    _digits = '';
   }
 }
 
