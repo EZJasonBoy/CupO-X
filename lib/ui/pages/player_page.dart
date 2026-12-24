@@ -9,6 +9,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../core/cast/dlna_cast_service.dart';
 import '../../core/cloud/local_stream_proxy.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/live_models.dart';
@@ -28,6 +29,7 @@ import '../../core/utils/device_profile.dart';
 import '../../core/utils/doh_resolver.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/dlna_cast_widgets.dart';
 import '../widgets/episode_picker_widgets.dart';
 import '../widgets/player_touch_gesture_layer.dart';
 import '../widgets/tv_focusable.dart';
@@ -133,6 +135,7 @@ class _PlayerPageState extends State<PlayerPage> {
   VideoController? _videoController;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
+  final _osdPrimaryFocusNode = FocusNode(debugLabel: 'PlayerOsdPlayPause');
   final FocusNode _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
   final FocusScopeNode _errorScopeNode =
       FocusScopeNode(debugLabel: 'PlayerErrorScope');
@@ -168,6 +171,15 @@ class _PlayerPageState extends State<PlayerPage> {
   final _seekAccelerator = SeekRepeatAccelerator();
   int? _heldSeekMs;
   final _deviceControls = const PlayerDeviceControls();
+  final _dlna = DlnaCastService();
+  DlnaDevice? _castDevice;
+  CastDeliveryMode _castMode = CastDeliveryMode.direct;
+  Timer? _castPoll;
+  bool _castBusy = false;
+  bool _castPlaying = false;
+  bool _pollingCast = false;
+  bool _localMediaChanged = false;
+  String _castMessage = '';
   bool get _useAudioFocus =>
       !widget.testDisableNativePlayer && !kIsWeb && Platform.isAndroid;
   bool _isScreenLocked = false;
@@ -452,6 +464,14 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       debugPrint('[PlayerPage] mpv $key failed: ${e.runtimeType}');
     }
+  }
+
+  void _startProxyTelemetry() {
+    if (_activeProxyToken?.isNotEmpty != true) return;
+    _statsTimer = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => _pollProxyTelemetry(),
+    );
   }
 
   void _pollProxyTelemetry() {
@@ -1194,6 +1214,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.position.listen((pos) {
+        if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
         if (!widget.isLiveMode && _isResolving) return;
         _onPosition(pos);
@@ -1201,6 +1222,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.duration.listen((dur) {
+        if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted || _isNativeEdrActive) return;
         if (!widget.isLiveMode && _isResolving) return;
         _onDuration(dur);
@@ -1214,12 +1236,14 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.completed.listen((completed) {
+        if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted || _isNativeEdrActive || widget.isLiveMode) return;
         _onCompletionChanged(completed);
       }),
     );
     _subs.add(
       player.stream.videoParams.listen((vp) {
+        if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted) return;
         if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
           unawaited(_readMediaProperty(chapters: false));
@@ -1242,6 +1266,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.error.listen((err) {
+        if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted || err.trim().isEmpty) return;
         if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
           debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
@@ -1293,7 +1318,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isDisposing || !mounted || call.method != 'onState') return;
     final args = call.arguments;
     if (args is! Map) return;
-    if (!_isNativeEdrActive || _isResolving) return;
+    if (!_isNativeEdrActive || _isResolving || _castDevice != null) return;
 
     final failed = args['failed'] == true;
     final completed = args['completed'] == true;
@@ -1394,7 +1419,7 @@ class _PlayerPageState extends State<PlayerPage> {
       });
       if (_isDisposing || !mounted) return;
       _nativeEdrTimeoutTimer = Timer(const Duration(seconds: 10), () {
-        if (mounted && _isNativeEdrActive && !_hasReceivedValidPlayback) {
+        if (mounted && _castDevice == null && _isNativeEdrActive && !_hasReceivedValidPlayback) {
           unawaited(
             _fallbackFromNativeEdrToMpv(
               reason: '原生 EDR 缓冲超时，已切换至 GPU 校色',
@@ -1454,7 +1479,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _syncDoviCorrection() async {
     if (_isDisposing || !mounted) return;
-    if (widget.isLiveMode) return;
+    if (widget.isLiveMode || _castDevice != null) return;
 
     final seq = _loadSeq;
     final requireProfile5 = CupoDeviceProfile.isConstrainedTvOrLowMem &&
@@ -1598,6 +1623,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _togglePlayOrPause() async {
     if (_isDisposing || !mounted) return;
+    if (_localMediaChanged) return _openLocalAfterCast();
     _liveConnectWatchdog?.cancel();
     if (_isNativeEdrActive) {
       try {
@@ -1612,6 +1638,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _seekToPosition(Duration target, {bool exact = false}) async {
     if (_isDisposing || !mounted) return;
+    if (_castDevice != null) return _seekCast(target);
+    if (_localMediaChanged) {
+      _position = target;
+      _publishProgress();
+      return;
+    }
     _cancelNextEpisodeCountdown();
     if (_isNativeEdrActive) {
       try {
@@ -1989,6 +2021,12 @@ class _PlayerPageState extends State<PlayerPage> {
   void dispose() {
     CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'dispose');
     _isDisposing = true;
+    _castPoll?.cancel();
+    _dlna.dispose();
+    if (_castDevice != null && _castMode.requiresForeground) {
+      unawaited(_castProxy.stopLanRelay());
+      unawaited(_deviceControls.setKeepScreenOn(false));
+    }
     _nextEpisodePrefetch.clear();
     _nextEpisodeCountdownTimer?.cancel();
     _lockOverlayTimer?.cancel();
@@ -2027,6 +2065,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _playing.dispose();
     _errorPrimaryFocusNode.dispose();
     _errorScopeNode.dispose();
+    _osdPrimaryFocusNode.dispose();
     _osdAspectFocusNode.dispose();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
@@ -2122,6 +2161,322 @@ class _PlayerPageState extends State<PlayerPage> {
     return epName.isNotEmpty ? '$vodTitle · $epName' : vodTitle;
   }
 
+  LocalStreamProxy get _castProxy =>
+      widget.sourceManager.panResolver.streamProxy;
+
+  Future<void> _pickCastDevice() async {
+    if (_isResolving || _isModalSheetOpen || _castDevice != null) return;
+    _isModalSheetOpen = true;
+    _osdTimer?.cancel();
+    final device = await showModalBottomSheet<DlnaDevice>(
+      context: context,
+      backgroundColor: CupoColors.surface,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => const DlnaDevicePickerSheet(),
+    );
+    _isModalSheetOpen = false;
+    if (!mounted) return;
+    if (device == null || _isResolving) {
+      _wakeOsd();
+      return;
+    }
+    _cancelNextEpisodeCountdown();
+    _liveConnectWatchdog?.cancel();
+    _nativeEdrTimeoutTimer?.cancel();
+    _statsTimer?.cancel();
+    _keyboardFocusNode.requestFocus();
+    final channel = _currentLiveChannel;
+    if (channel != null && channel.urls.isNotEmpty) {
+      final line = _liveLineIndex.clamp(0, channel.urls.length - 1);
+      await _castStream(
+        device,
+        StreamVariant(
+          label: _qualityLabel,
+          url: channel.urls[line],
+          headers: channel.headersForLine(line),
+        ),
+      );
+    } else if (_variants.isNotEmpty) {
+      final variant = _variants[_selectedVariantIndex];
+      await _castStream(
+        device,
+        variant.copyWith(
+          url: _activeUpstreamStreamUrl ?? variant.url,
+          headers: _activeUpstreamStreamHeaders,
+        ),
+      );
+    }
+  }
+
+  Future<void> _castStream(DlnaDevice device, StreamVariant variant) async {
+    final first = _castDevice == null;
+    final seq = first ? ++_loadSeq : _loadSeq;
+    final wasPlaying = _isPlaying;
+    final mode = DlnaCastService.classifyDeliveryMode(
+      streamUrl: variant.url,
+      headers: variant.headers,
+      useLocalProxy: variant.useLocalProxy,
+    );
+    final resume = _pendingSeekMs > 0
+        ? Duration(milliseconds: _pendingSeekMs)
+        : _position;
+    _castPoll?.cancel();
+    setState(() {
+      _castDevice = device;
+      _castMode = mode;
+      _castBusy = true;
+      _castMessage = '正在连接电视…';
+      _showOsd = false;
+      _isResolving = false;
+    });
+    bool current() => mounted && seq == _loadSeq && _castDevice == device;
+    try {
+      if (first) {
+        if (_isNativeEdrActive) {
+          await _nativeEdrChannel.invokeMethod<void>('pause');
+        } else {
+          await _player?.pause();
+        }
+      }
+      if (!current()) return;
+      var url = variant.url;
+      if (mode.requiresForeground) {
+        final host = await DlnaCastService.detectLocalLanIpv4ForTarget(
+          device.host,
+        );
+        if (!current()) return;
+        if (host == '127.0.0.1') throw const FormatException('没有可用的局域网地址');
+        final relay = await _castProxy.startLanRelay(
+          lanHost: host,
+          existingStreamToken: _activeProxyToken,
+          upstreamUrl: url,
+          headers: variant.headers,
+          fileName: _currentEpisode?.panFileName,
+          mirrorUrls: variant.mirrorUrls,
+          isVip: variant.isVip,
+        );
+        url = relay.url.toString();
+      } else {
+        await _castProxy.stopLanRelay();
+      }
+      if (!current()) return;
+      await _deviceControls.setKeepScreenOn(mode.requiresForeground);
+      if (!current()) return;
+      final mimeType = LocalStreamProxy.isHlsPlaylistUrl(url)
+          ? 'application/vnd.apple.mpegurl'
+          : Uri.parse(url).path.toLowerCase().endsWith('.mkv')
+          ? 'video/x-matroska'
+          : 'video/mp4';
+      await _dlna.setAvTransportUri(
+        device,
+        url,
+        title: _displayTitle,
+        mimeType: mimeType,
+      );
+      if (!current()) return;
+      await _dlna.play(device);
+      if (!current()) return;
+      _castPlaying = true;
+      _pendingSeekMs = 0;
+      _castMessage = '';
+      if (!widget.isLiveMode && resume > const Duration(seconds: 5)) {
+        await _seekCast(resume);
+      }
+      if (!current()) return;
+      setState(() => _castBusy = false);
+      _castPoll = Timer.periodic(
+        const Duration(seconds: 2),
+        (timer) => _pollCast(device, timer),
+      );
+    } on Exception {
+      if (!current()) return;
+      await _endCast(sendStop: false, resumeLocal: first && wasPlaying);
+      if (mounted) _showHudHint('投屏失败，请检查局域网或更换清晰度');
+    }
+  }
+
+  Future<void> _pollCast(DlnaDevice device, Timer timer) async {
+    if (_pollingCast || _isResolving) return;
+    _pollingCast = true;
+    try {
+      final info = await _dlna.getTransportInfo(device);
+      if (!timer.isActive) return;
+      setState(() {
+        _castPlaying = info.state == 'PLAYING' || info.state == 'TRANSITIONING';
+        _castMessage = info.state == 'STOPPED' ? '电视已停止播放' : '';
+      });
+      if (widget.isLiveMode) return;
+      final progress = await _dlna.getPositionInfo(device);
+      if (!timer.isActive || progress.relTime == 'NOT_IMPLEMENTED') return;
+      setState(() {
+        _position = progress.position;
+        if (progress.duration > Duration.zero) _duration = progress.duration;
+      });
+    } on Exception {
+      if (timer.isActive) setState(() => _castMessage = '暂时无法同步电视状态');
+    } finally {
+      _pollingCast = false;
+    }
+  }
+
+  Future<void> _castCommand(Future<void> Function(DlnaDevice) action) async {
+    final device = _castDevice;
+    if (device == null) return;
+    try {
+      await action(device);
+    } on Exception {
+      if (mounted && device == _castDevice) {
+        setState(() => _castMessage = '电视未响应，请重试或更换线路');
+      }
+    }
+  }
+
+  Future<void> _seekCast(Duration target) => _castCommand((device) async {
+    final seq = _loadSeq;
+    await _dlna.seek(device, target);
+    if (mounted && seq == _loadSeq) setState(() => _position = target);
+  });
+
+  Future<void> _endCast({
+    bool resumeLocal = false,
+    bool sendStop = true,
+    bool exiting = false,
+  }) async {
+    if (_castDevice == null) return;
+    _castPoll?.cancel();
+    ++_loadSeq;
+    setState(() => _castBusy = true);
+    if (sendStop) await _castCommand(_dlna.stop);
+    if (!mounted) return;
+    await _castProxy.stopLanRelay();
+    await _deviceControls.setKeepScreenOn(false);
+    if (!mounted) return;
+    if (exiting) {
+      _castDevice = null;
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _castDevice = null;
+      _castBusy = false;
+      _isResolving = false;
+      _playing.value = false;
+      _showOsd = true;
+    });
+    if (_localMediaChanged) {
+      if (resumeLocal) await _openLocalAfterCast();
+      return;
+    }
+    _startProxyTelemetry();
+    if (!widget.isLiveMode && sendStop) {
+      await _seekToPosition(_position, exact: true);
+    }
+    if (!mounted) return;
+    if (resumeLocal && !_isPlaying) {
+      if (_isNativeEdrActive) {
+        await _nativeEdrChannel.invokeMethod<void>('play');
+      } else {
+        await _player?.play();
+      }
+    }
+    if (mounted) _scheduleOsdAutoHide();
+  }
+
+  Future<void> _openLocalAfterCast() async {
+    _localMediaChanged = false;
+    if (widget.isLiveMode) {
+      await _loadCurrentLiveChannel();
+    } else if (_variants.isNotEmpty) {
+      _pendingSeekMs = _position.inMilliseconds;
+      await _openVariantAt(_selectedVariantIndex, preservePosition: false);
+    } else {
+      await _loadCurrentMedia();
+    }
+  }
+
+  Future<void> _confirmRelayExit() async {
+    if (_isModalSheetOpen) return;
+    _isModalSheetOpen = true;
+    final exit = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('结束局域网中转？'),
+        content: const Text('退出本页将中断电视播放。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('保持中转继续'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('结束投屏并退出'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (exit == true) {
+      await _endCast(exiting: true);
+    }
+    _isModalSheetOpen = false;
+  }
+
+  Widget _buildCastRemote(DlnaDevice device) {
+    final busy = _castBusy || _isResolving;
+    return ColoredBox(
+      color: CupoColors.canvas,
+      child: Column(
+        children: [
+          _buildTopBar(),
+          if (busy) const LinearProgressIndicator(),
+          Expanded(
+            child: AbsorbPointer(
+              absorbing: busy,
+              child: DlnaCastRemoteView(
+                device: device,
+                mode: _castMode,
+                title: _displayTitle,
+                quality: _qualityLabel,
+                isLive: widget.isLiveMode,
+                playing: _castPlaying,
+                position: _position,
+                duration: _duration,
+                message: _isResolving
+                    ? _resolvingHint
+                    : _errorMessage.isNotEmpty
+                    ? '解析失败，请切换线路或剧集'
+                    : _castMessage,
+                onSeek: _seekCast,
+                onToggle: () => _castCommand((d) async {
+                  final play = !_castPlaying;
+                  await (play ? _dlna.play(d) : _dlna.pause(d));
+                  if (mounted && d == _castDevice) {
+                    setState(() => _castPlaying = play);
+                  }
+                }),
+                onVolume: (delta) => _castCommand((d) async {
+                  final volume = await _dlna.getVolume(d);
+                  if (volume != null && mounted && d == _castDevice) {
+                    await _dlna.setVolume(d, volume + delta);
+                  }
+                }),
+                onEpisodes: _showEpisodeOrChannelDrawer,
+                onQuality: widget.isLiveMode
+                    ? _showLiveChannelDrawer
+                    : _canSwitchQualityOrRoute
+                    ? _showQualityAndRouteSheet
+                    : null,
+                onResumeLocal: () => _endCast(resumeLocal: true),
+                onStop: _endCast,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _loadCurrentMedia() async {
     if (_isDisposing || !mounted) return;
     _cancelNextEpisodeCountdown();
@@ -2130,6 +2485,10 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
+    if (_castDevice != null) {
+      _castPoll?.cancel();
+      _localMediaChanged = true;
+    }
     _heldSeekMs = null;
     _appliedIntroSkipForEpisode = false;
     _triggeredOutroForEpisode = false;
@@ -2270,6 +2629,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final activeSeq = seq ?? ++_loadSeq;
     _statsTimer?.cancel();
     final variant = _variants[index];
+    _castPoll?.cancel();
+    _localMediaChanged = _castDevice != null;
 
     if (!isAutoFallback) {
       _retriedDirectWithoutProxy = false;
@@ -2328,6 +2689,13 @@ class _PlayerPageState extends State<PlayerPage> {
         ? ep.panFileName
         : ep?.name;
 
+    if (_castDevice case final device?) {
+      _activeUpstreamStreamUrl = variant.url;
+      _activeUpstreamStreamHeaders = variant.headers;
+      await _castStream(device, variant);
+      return;
+    }
+
     final resolver = widget.sourceManager.panResolver;
     final prepared = await resolver.prepareStreamForPlayback(
       url: variant.url,
@@ -2345,12 +2713,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     _activeProxyToken = prepared.proxyToken;
-    if (_activeProxyToken?.isNotEmpty == true) {
-      _statsTimer = Timer.periodic(
-        const Duration(milliseconds: 500),
-        (_) => _pollProxyTelemetry(),
-      );
-    }
+    _startProxyTelemetry();
     _isProxyAccelerated = prepared.isProxied;
     _activeStreamUrl = prepared.url;
     _activeStreamHeaders = prepared.headers;
@@ -2700,6 +3063,12 @@ class _PlayerPageState extends State<PlayerPage> {
     });
 
     await _releaseActiveProxy();
+    if (!mounted || seq != _loadSeq) return;
+    _localMediaChanged = _castDevice != null;
+    if (_castDevice case final device?) {
+      await _castStream(device, StreamVariant(label: _qualityLabel, url: url, headers: lineHeaders));
+      return;
+    }
     try {
       await _mpvTuningFuture;
       if (_isDisposing || !mounted || seq != _loadSeq) return;
@@ -2833,7 +3202,7 @@ class _PlayerPageState extends State<PlayerPage> {
   // ---------------------------------------------------------------------------
 
   void _wakeOsd() {
-    if (_isScreenLocked) return;
+    if (_isScreenLocked || _castDevice != null) return;
     if (!_showOsd) {
       setState(() => _showOsd = true);
     }
@@ -2861,6 +3230,20 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  void _focusVodOsd() {
+    if (_showOsd) {
+      _osdPrimaryFocusNode.requestFocus();
+      _scheduleOsdAutoHide();
+      return;
+    }
+    _wakeOsd();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _showOsd && !_isModalSheetOpen) {
+        _osdPrimaryFocusNode.requestFocus();
+      }
+    });
+  }
+
   void _hideOsdAndRestoreFocus() {
     _osdTimer?.cancel();
     if (_osdVisible) {
@@ -2873,7 +3256,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _scheduleOsdAutoHide() {
     _osdTimer?.cancel();
-    _osdTimer = Timer(const Duration(milliseconds: 3500), () {
+    final delay = _osdChildFocused
+        ? const Duration(seconds: 6)
+        : const Duration(milliseconds: 3500);
+    _osdTimer = Timer(delay, () {
       if (!mounted) return;
       if (_isPlaying && !_isDraggingSlider && _errorMessage.isEmpty) {
         setState(() => _showOsd = false);
@@ -3064,6 +3450,11 @@ class _PlayerPageState extends State<PlayerPage> {
       return KeyEventResult.ignored;
     }
 
+    if (_castDevice != null) {
+      if (!isBackKey) return KeyEventResult.ignored;
+      Navigator.of(context).maybePop();
+      return KeyEventResult.handled;
+    }
     if (repeat && errorVisible) return KeyEventResult.ignored;
 
     // Error overlay active (both VOD & Live): NEVER swallow D-Pad navigation,
@@ -3197,64 +3588,60 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
-    if (isMenuKey) {
-      _openSourceOrEpisodeMenu();
-      return KeyEventResult.handled;
+    final action = VodRemoteNavigator.routeVodKey(
+      key,
+      isTvMode: CupoDeviceProfile.isTvMode(context),
+      focusedOnOsdChild: focusedOnOsdChild,
+      osdVisible: _showOsd,
+      isRepeat: repeat,
+    );
+    switch (action) {
+      case VodRemoteAction.focusOsd:
+        _focusVodOsd();
+      case VodRemoteAction.openEpisodeDrawer:
+        if ((_currentSource?.episodes.length ?? 0) > 1 || _chapters.value.isNotEmpty) {
+          unawaited(_showEpisodeOrChannelDrawer());
+        } else {
+          _focusVodOsd();
+        }
+      case VodRemoteAction.openMenu:
+        _openSourceOrEpisodeMenu();
+      case VodRemoteAction.hideOsd:
+        _hideOsdAndRestoreFocus();
+      case VodRemoteAction.prevEpisode:
+      case VodRemoteAction.nextEpisode:
+        _playEpisode(_episodeIndex + (action == VodRemoteAction.nextEpisode ? 1 : -1));
+        _wakeOsd();
+      case VodRemoteAction.playPause:
+        unawaited(_togglePlayOrPause());
+        _showHudHint(_isPlaying ? '暂停' : '播放');
+        _wakeOsd();
+      case VodRemoteAction.seekLeft:
+      case VodRemoteAction.seekRight:
+        // Repeats can arrive faster than the decoder reports the previous seek.
+        if (!repeat) _heldSeekMs = _position.inMilliseconds;
+        final step = _seekAccelerator.nextStepSeconds(isRepeat: repeat);
+        _seekRelative(action == VodRemoteAction.seekLeft ? -step : step);
+      case VodRemoteAction.volumeUp:
+      case VodRemoteAction.volumeDown:
+        _adjustVolume(action == VodRemoteAction.volumeUp ? 10 : -10);
+      case VodRemoteAction.back:
+        if (_isDesktop && _isDesktopFullscreen) {
+          _toggleDesktopFullscreen();
+        } else {
+          Navigator.of(context).maybePop();
+        }
+      case VodRemoteAction.ignored:
+        if (focusedOnOsdChild) _scheduleOsdAutoHide();
+        if (key == LogicalKeyboardKey.keyF) {
+          _toggleDesktopFullscreen();
+        } else if (key == LogicalKeyboardKey.keyM) {
+          _toggleMute();
+        } else {
+          return KeyEventResult.ignored;
+        }
     }
-
-    if (focusedOnOsdChild &&
-        (key == LogicalKeyboardKey.arrowLeft ||
-            key == LogicalKeyboardKey.arrowRight ||
-            key == LogicalKeyboardKey.arrowUp ||
-            key == LogicalKeyboardKey.arrowDown ||
-            key == LogicalKeyboardKey.select ||
-            key == LogicalKeyboardKey.enter ||
-            key == LogicalKeyboardKey.numpadEnter ||
-            key == LogicalKeyboardKey.gameButtonA)) {
-      _scheduleOsdAutoHide();
-      return KeyEventResult.ignored;
-    }
-
-    if (key == LogicalKeyboardKey.space ||
-        key == LogicalKeyboardKey.select ||
-        key == LogicalKeyboardKey.mediaPlayPause) {
-      unawaited(_togglePlayOrPause());
-      _showHudHint(_isPlaying ? '暂停' : '播放');
-      _wakeOsd();
-      return KeyEventResult.handled;
-    }
-    if (horizontal) {
-      // Repeats can arrive faster than the decoder reports the previous seek.
-      if (!repeat) _heldSeekMs = _position.inMilliseconds;
-      final step = _seekAccelerator.nextStepSeconds(isRepeat: repeat);
-      _seekRelative(key == LogicalKeyboardKey.arrowLeft ? -step : step);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowUp) {
-      _adjustVolume(10);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      _adjustVolume(-10);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.keyF) {
-      _toggleDesktopFullscreen();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.keyM) {
-      _toggleMute();
-      return KeyEventResult.handled;
-    }
-    if (isBackKey) {
-      if (_isDesktop && _isDesktopFullscreen) {
-        _toggleDesktopFullscreen();
-      } else {
-        Navigator.of(context).maybePop();
-      }
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    return KeyEventResult.handled;
   }
 
   // ---------------------------------------------------------------------------
@@ -4221,27 +4608,32 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    _syncErrorFocusTransition();
+    final cast = _castDevice;
+    if (cast == null) _syncErrorFocusTransition();
+    final interceptRelay = cast != null && _castMode.requiresForeground;
     final screenW = MediaQuery.sizeOf(context).width;
     final errorVisible = _errorMessage.isNotEmpty;
-    final interceptBackToHideLiveOsd =
-        widget.isLiveMode && _showOsd && _osdChildFocused && !errorVisible;
+    final interceptBackToHideOsd =
+        cast == null && _showOsd && _osdChildFocused && !errorVisible;
 
     return PopScope(
       canPop:
-          !interceptBackToHideLiveOsd &&
+          !interceptRelay &&
+          !interceptBackToHideOsd &&
           !_liveDigitBuffer.hasDigits &&
           _nextEpisodeCountdownSec == 0 &&
           !_isScreenLocked,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (_isScreenLocked) {
+        if (interceptRelay) {
+          unawaited(_confirmRelayExit());
+        } else if (_isScreenLocked) {
           _toggleUnlockButton();
         } else if (_liveDigitBuffer.hasDigits) {
           _liveDigitBuffer.clear();
         } else if (_nextEpisodeCountdownSec > 0) {
           _cancelNextEpisodeCountdown();
-        } else if (interceptBackToHideLiveOsd) {
+        } else if (interceptBackToHideOsd) {
           _hideOsdAndRestoreFocus();
         }
       },
@@ -4309,6 +4701,9 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
 
+                if (cast != null)
+                  _buildCastRemote(cast)
+                else ...[
                 // Buffering / Resolving indicator
                 ValueListenableBuilder(
                   valueListenable: _bufferStatus,
@@ -4391,6 +4786,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     if (_osdChildFocused != hasFocus && mounted) {
                       if (hasFocus) _liveDigitBuffer.clear();
                       setState(() => _osdChildFocused = hasFocus);
+                      if (hasFocus) _scheduleOsdAutoHide();
                     }
                   },
                   child: ExcludeFocus(
@@ -4448,6 +4844,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                     ),
                   ),
+                ],
               ],
             ),
           ),
@@ -4820,6 +5217,15 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               ),
+              if (!CupoDeviceProfile.isTvMode(context))
+                IconButton(
+                  key: const ValueKey('player_cast_btn'),
+                  tooltip: _castDevice == null ? '投屏' : '投屏中',
+                  onPressed: _castDevice == null && !_isResolving ? _pickCastDevice : null,
+                  icon: Icon(_castDevice == null ? Icons.cast_rounded : Icons.cast_connected_rounded,
+                      color: _castDevice == null ? Colors.white : CupoColors.success),
+                ),
+              if (_castDevice == null)
               ValueListenableBuilder(
                 valueListenable: _telemetry,
                 builder: (_, badge, _) {
@@ -4857,7 +5263,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   );
                 },
               ),
-              if (_hwdecBadge != null && !_isNativeEdrActive)
+              if (_castDevice == null && _hwdecBadge != null && !_isNativeEdrActive)
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: Text(
@@ -4866,7 +5272,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     style: const TextStyle(color: Colors.white, fontSize: 11),
                   ),
                 ),
-              if (_qualityLabel.isNotEmpty)
+              if (_qualityLabel.isNotEmpty && _castDevice == null)
                 InkWell(
                   onTap: _canSwitchQualityOrRoute
                       ? _showQualityAndRouteSheet
@@ -4914,6 +5320,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _buildBottomBar() {
+    final isTv = CupoDeviceProfile.isTvMode(context);
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -4949,7 +5356,9 @@ class _PlayerPageState extends State<PlayerPage> {
                           ),
                         ),
                         Expanded(
-                          child: Slider(
+                          child: ExcludeFocus(
+                            excluding: isTv,
+                            child: Slider(
                             value: totalMs > 0
                                 ? currentMs.clamp(0.0, totalMs)
                                 : 0.0,
@@ -4981,6 +5390,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               _scheduleOsdAutoHide();
                             },
                           ),
+                          ),
                         ),
                         Text(
                           formatPlaybackTime(progress.duration.inMilliseconds),
@@ -4995,36 +5405,31 @@ class _PlayerPageState extends State<PlayerPage> {
                   },
                 ),
               const SizedBox(height: 4),
-              Row(
+              FocusTraversalGroup(
+                policy: OrderedTraversalPolicy(),
+                child: Row(
                 children: [
                   ValueListenableBuilder(
                     valueListenable: _playing,
-                    builder: (_, playing, _) => IconButton(
-                      onPressed: () {
+                    builder: (_, playing, _) => _OsdPillButton(
+                      key: const ValueKey('player_osd_play_pause_btn'),
+                      focusNode: _osdPrimaryFocusNode,
+                      onTap: () {
                         unawaited(_togglePlayOrPause());
                         _wakeOsd();
                       },
-                      icon: Icon(
-                        playing
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                        size: 28,
-                        color: Colors.white,
-                      ),
-                      tooltip: playing ? '暂停' : '播放',
+                      icon: playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      label: playing ? '暂停' : '播放',
                     ),
                   ),
                   if (!widget.isLiveMode && _hasNextEpisode)
-                    IconButton(
-                      onPressed: () => _playEpisode(_episodeIndex + 1),
-                      icon: const Icon(
-                        Icons.skip_next_rounded,
-                        size: 26,
-                        color: Colors.white,
-                      ),
-                      tooltip: '下一集',
+                    _OsdPillButton(
+                      key: const ValueKey('player_osd_next_ep_btn'),
+                      onTap: () => _playEpisode(_episodeIndex + 1),
+                      icon: Icons.skip_next_rounded,
+                      label: '下一集',
                     ),
-                  if (_isDesktop) ...[
+                  if (_isDesktop && !isTv) ...[
                     IconButton(
                       onPressed: _toggleMute,
                       icon: Icon(
@@ -5060,6 +5465,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             if (!widget.isLiveMode) ...[
                               if (_canSwitchQualityOrRoute) ...[
                                 _OsdPillButton(
+                                  key: const ValueKey('player_osd_quality_btn'),
                                   label: _variants.length > 1
                                       ? '清晰度'
                                       : '线路',
@@ -5068,11 +5474,13 @@ class _PlayerPageState extends State<PlayerPage> {
                                 const SizedBox(width: 8),
                               ],
                               _OsdPillButton(
+                                key: const ValueKey('player_osd_speed_btn'),
                                 label: '${_speed}x',
                                 onTap: _showSpeedSheet,
                               ),
                               const SizedBox(width: 8),
                               _OsdPillButton(
+                                key: const ValueKey('player_osd_dovi_btn'),
                                 label: _doviPillLabel,
                                 highlighted:
                                     _activeDoviEngine != ActiveDoviEngine.none,
@@ -5100,7 +5508,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               label: widget.isLiveMode ? '切台/换线' : '选集',
                               onTap: _showEpisodeOrChannelDrawer,
                             ),
-                            if (_isDesktop) ...[
+                            if (_isDesktop && !isTv) ...[
                               const SizedBox(width: 6),
                               IconButton(
                                 onPressed: _toggleDesktopFullscreen,
@@ -5121,6 +5529,16 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ],
               ),
+              ),
+              if (isTv && !widget.isLiveMode && _showOsd)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    '方向键选择 · 确认打开 · 频道键切集 · 返回隐藏',
+                    key: Key('player_tv_remote_hint'),
+                    style: TextStyle(color: Colors.white60, fontSize: 12),
+                  ),
+                ),
             ],
           ),
         ),
@@ -5173,11 +5591,13 @@ class _OsdPillButton extends StatelessWidget {
     super.key,
     required this.label,
     required this.onTap,
+    this.icon,
     this.highlighted = false,
     this.focusNode,
   });
 
   final String label;
+  final IconData? icon;
   final VoidCallback onTap;
   final bool highlighted;
   final FocusNode? focusNode;
@@ -5186,7 +5606,7 @@ class _OsdPillButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return CupoFocusableBox(
       focusNode: focusNode,
-      ensureVisibleOnFocus: false,
+      ensureVisibleOnFocus: true,
       onTap: onTap,
       builder: (_, focused, hovered) => AnimatedScale(
         scale: focused ? 1.05 : 1.0,
@@ -5198,8 +5618,8 @@ class _OsdPillButton extends StatelessWidget {
             color: highlighted
                 ? CupoColors.red.withValues(alpha: focused ? 0.96 : 0.82)
                 : (focused || hovered
-                    ? Colors.white.withValues(alpha: 0.24)
-                    : Colors.white.withValues(alpha: 0.12)),
+                      ? Colors.white.withValues(alpha: 0.24)
+                      : Colors.white.withValues(alpha: 0.12)),
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: focused
@@ -5216,16 +5636,21 @@ class _OsdPillButton extends StatelessWidget {
                   ]
                 : const [],
           ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: focused || highlighted
-                  ? FontWeight.w700
-                  : FontWeight.w600,
-            ),
-          ),
+          child: icon != null
+              ? Tooltip(
+                  message: label,
+                  child: Icon(icon, color: Colors.white, size: 26),
+                )
+              : Text(
+                  label,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: focused || highlighted
+                        ? FontWeight.w700
+                        : FontWeight.w600,
+                  ),
+                ),
         ),
       ),
     );

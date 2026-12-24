@@ -435,6 +435,8 @@ class LocalStreamProxy {
     Uri baseUri, {
     required String token,
     required int port,
+    String host = '127.0.0.1',
+    String Function(String path, String url)? registerTarget,
     List<String>? outSegmentUrls,
   }) {
     final rawLines = content.replaceAll('\r\n', '\n').split('\n');
@@ -443,10 +445,11 @@ class LocalStreamProxy {
     var nextLineIsSubPlaylist = false;
 
     String buildLocalUrl(String path, String targetUrl) {
-      final encoded = base64Url.encode(utf8.encode(targetUrl));
+      final encoded = registerTarget?.call(path, targetUrl) ??
+          base64Url.encode(utf8.encode(targetUrl));
       return Uri(
         scheme: 'http',
-        host: '127.0.0.1',
+        host: host,
         port: port,
         path: path,
         queryParameters: {'token': token, 'u': encoded},
@@ -461,13 +464,21 @@ class LocalStreamProxy {
       }
 
       if (line.startsWith('#')) {
+        // Player-specific request headers must stay off the LAN playlist.
+        if (registerTarget != null &&
+            (line.startsWith('#EXTVLCOPT:') ||
+                line.startsWith('#EXTHTTP:') ||
+                line.startsWith('#KODIPROP:'))) {
+          continue;
+        }
         if (line.startsWith('#EXT-X-STREAM-INF')) {
           nextLineIsSubPlaylist = true;
           out.add(rawLine);
           continue;
         }
         final isMediaPlaylistAttr = line.startsWith('#EXT-X-MEDIA:');
-        if (line.startsWith('#EXT-X-KEY:') ||
+        if ((registerTarget != null && line.contains('URI="')) ||
+            line.startsWith('#EXT-X-KEY:') ||
             line.startsWith('#EXT-X-MAP:') ||
             isMediaPlaylistAttr) {
           final rewrittenTag = line.replaceAllMapped(
@@ -907,7 +918,8 @@ class LocalStreamProxy {
     return _startFuture ??= _startServer();
   }
 
-  Future<HttpServer> _startServer() async {
+  void _ensureHttpClient() {
+    if (_client != null) return;
     final maxNeededConn = max(
       max(maxConcurrency, multiMirrorConcurrency),
       max(nonVipConcurrency, quarkNonVipConcurrency),
@@ -919,7 +931,10 @@ class LocalStreamProxy {
       ..idleTimeout = const Duration(seconds: 30);
     dohResolver.configureDirectHttpClient(client, directAll: true);
     _client = client;
+  }
 
+  Future<HttpServer> _startServer() async {
+    _ensureHttpClient();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server = server;
     server.listen(
@@ -959,6 +974,28 @@ class LocalStreamProxy {
     bool? isVip,
   }) async {
     final server = await ensureStarted();
+    final token = _registerStream(upstreamUrl, headers, mirrorUrls, isVip);
+    if (isHlsPlaylistUrl(upstreamUrl) &&
+        _requiresHlsRewrite(upstreamUrl, headers)) {
+      return Uri(
+        scheme: 'http',
+        host: '127.0.0.1',
+        port: server.port,
+        path: '/hls.m3u8',
+        queryParameters: {'token': token},
+      );
+    }
+    final mediaFile = _pickSafeMediaFileName(upstreamUrl, fileName);
+    return Uri(
+      scheme: 'http',
+      host: '127.0.0.1',
+      port: server.port,
+      path: '/s/$token/$mediaFile',
+    );
+  }
+
+  String _registerStream(String upstreamUrl, Map<String, String> headers,
+      List<String> mirrorUrls, bool? isVip) {
     final token = _generateToken();
     final uniqueMirrors = <String>[];
     final seen = <String>{};
@@ -1048,23 +1085,70 @@ class LocalStreamProxy {
       aimdRecoveryBytes: aimdRecoveryBytes,
       clock: _clock,
     );
-    if (isHlsPlaylistUrl(upstreamUrl) &&
-        _requiresHlsRewrite(upstreamUrl, headers)) {
-      return Uri(
-        scheme: 'http',
-        host: '127.0.0.1',
-        port: server.port,
-        path: '/hls.m3u8',
-        queryParameters: {'token': token},
-      );
+    return token;
+  }
+
+  _LanRelay? _lanRelay;
+  int _relayGeneration = 0;
+  bool get isLanRelayRunning => _lanRelay != null;
+  int? get lanRelayPort => _lanRelay?.server.port;
+
+  Future<({Uri url, String castToken, int port, String host})> startLanRelay({
+    required String lanHost,
+    String? existingStreamToken,
+    String? upstreamUrl,
+    Map<String, String> headers = const {},
+    String? fileName,
+    List<String> mirrorUrls = const [],
+    bool? isVip,
+  }) async {
+    final stopped = stopLanRelay();
+    final generation = _relayGeneration;
+    await stopped;
+    if (_disposed) throw StateError('LocalStreamProxy disposed');
+    if (InternetAddress.tryParse(lanHost)?.type != InternetAddressType.IPv4) {
+      throw const FormatException('局域网中转需要 IPv4 地址');
     }
-    final mediaFile = _pickSafeMediaFileName(upstreamUrl, fileName);
-    return Uri(
+    _ensureHttpClient();
+    final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+    if (_disposed || generation != _relayGeneration) {
+      await server.close(force: true);
+      throw const HttpException('中转已取消');
+    }
+    final existing = _streams[existingStreamToken];
+    final ownsStream = existing == null || existing.disposed;
+    if (ownsStream && (upstreamUrl == null || upstreamUrl.isEmpty)) {
+      await server.close(force: true);
+      throw ArgumentError('需要可用的视频源');
+    }
+    final entry = ownsStream
+        ? _streams[_registerStream(upstreamUrl!, headers, mirrorUrls, isVip)]!
+        : existing;
+    final token = _generateToken();
+    final relay = _LanRelay(server, lanHost, token, entry, ownsStream);
+    _lanRelay = relay;
+    server.listen((request) => _handleRequest(request, relay: relay));
+    final hls = isHlsPlaylistUrl(entry.upstreamUrl);
+    final url = Uri(
       scheme: 'http',
-      host: '127.0.0.1',
+      host: lanHost,
       port: server.port,
-      path: '/s/$token/$mediaFile',
+      path: hls
+          ? '/hls.m3u8'
+          : '/s/$token/${_pickSafeMediaFileName(entry.upstreamUrl, fileName)}',
+      queryParameters: hls ? {'token': token} : null,
     );
+    return (url: url, castToken: token, port: server.port, host: lanHost);
+  }
+
+  Future<void> stopLanRelay() async {
+    _relayGeneration++;
+    final relay = _lanRelay;
+    _lanRelay = null;
+    if (relay == null) return;
+    final closing = relay.server.close(force: true);
+    if (relay.ownsStream) await unregister(relay.entry.token);
+    await closing;
   }
 
   static const int _maxSubtitleBytes = 20 * 1024 * 1024;
@@ -1269,6 +1353,7 @@ class LocalStreamProxy {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    await stopLanRelay();
     final entries = _streams.values.toList();
     _streams.clear();
     _subtitles.clear();
@@ -1315,12 +1400,20 @@ class LocalStreamProxy {
   // Request Routing
   // ---------------------------------------------------------------------------
 
-  Future<void> _handleRequest(HttpRequest request) async {
+  Future<void> _handleRequest(HttpRequest request, {_LanRelay? relay}) async {
     final response = request.response;
     response.bufferOutput = false;
 
     try {
       final segments = request.uri.pathSegments;
+      if (relay != null) {
+        if (relay != _lanRelay || !relay.allows(request.uri)) {
+          response.statusCode = HttpStatus.forbidden;
+          await response.close();
+          return;
+        }
+        response.headers.set('transferMode.dlna.org', 'Streaming');
+      }
       if (segments.length == 3 && segments[0] == 'sub') {
         await _handleSubtitleRequest(request, segments[1], segments[2]);
         return;
@@ -1332,7 +1425,7 @@ class LocalStreamProxy {
 
       if (segments.length == 1 && segments[0] == 'hls.m3u8') {
         final token = (request.uri.queryParameters['token'] ?? '').trim();
-        final entry = token.isEmpty ? null : _streams[token];
+        final entry = relay?.entry ?? _streams[token];
         if (entry == null || entry.disposed) {
           response.statusCode = HttpStatus.notFound;
           await response.close();
@@ -1340,22 +1433,24 @@ class LocalStreamProxy {
         }
         final encodedTarget = (request.uri.queryParameters['u'] ?? '').trim();
         final targetUrl = encodedTarget.isNotEmpty
-            ? _decodeBase64Url(encodedTarget)
+            ? (relay == null ? _decodeBase64Url(encodedTarget) : relay.targets[('/hls.m3u8', encodedTarget)])
             : entry.upstreamUrl;
         if (targetUrl == null) {
           response.statusCode = HttpStatus.badRequest;
           await response.close();
           return;
         }
-        await _serveHlsPlaylist(request, entry, targetUrl);
+        await _serveHlsPlaylist(request, entry, targetUrl, relay);
         return;
       }
 
       if (segments.length == 2 && segments[0] == 'hls' && segments[1] == 'seg') {
         final token = (request.uri.queryParameters['token'] ?? '').trim();
-        final entry = token.isEmpty ? null : _streams[token];
+        final entry = relay?.entry ?? _streams[token];
         final encodedSeg = (request.uri.queryParameters['u'] ?? '').trim();
-        final segUrl = encodedSeg.isEmpty ? null : _decodeBase64Url(encodedSeg);
+        final segUrl = relay == null
+            ? _decodeBase64Url(encodedSeg)
+            : relay.targets[('/hls/seg', encodedSeg)];
         if (entry == null || entry.disposed) {
           response.statusCode = HttpStatus.notFound;
           await response.close();
@@ -1385,7 +1480,7 @@ class LocalStreamProxy {
         return;
       }
 
-      final entry = _streams[token];
+      final entry = relay?.entry ?? _streams[token];
       if (entry == null || entry.disposed) {
         response.statusCode = HttpStatus.notFound;
         await response.close();
@@ -1449,7 +1544,7 @@ class LocalStreamProxy {
       }
       if (lowerContentType.contains('mpegurl') ||
           isHlsPlaylistUrl(entry.upstreamUrl)) {
-        await _serveHlsPlaylist(request, entry, entry.upstreamUrl);
+        await _serveHlsPlaylist(request, entry, entry.upstreamUrl, relay);
         return;
       }
       if (!meta.supportsRange ||
@@ -2067,9 +2162,10 @@ class LocalStreamProxy {
     HttpRequest request,
     _RegisteredStream entry,
     String targetUrl,
+    _LanRelay? relay,
   ) async {
     final response = request.response;
-    final server = _server;
+    final server = relay?.server ?? _server;
     if (server == null) {
       response.statusCode = HttpStatus.serviceUnavailable;
       await response.close();
@@ -2129,11 +2225,13 @@ class LocalStreamProxy {
       }
 
       final parsedSegUrls = <String>[];
-      final outputText = entry.needsHlsRewrite
+      final outputText = relay != null || entry.needsHlsRewrite
           ? rewriteM3u8Playlist(
               body,
               opened.finalUri,
-              token: entry.token,
+              token: relay?.token ?? entry.token,
+              host: relay?.host ?? '127.0.0.1',
+              registerTarget: relay?.beginPlaylist(targetUrl),
               port: server.port,
               outSegmentUrls: parsedSegUrls,
             )
@@ -4579,5 +4677,54 @@ class _RangeSession {
   Future<void> _waitForSignal() {
     _waiter ??= Completer<void>();
     return _waiter!.future;
+  }
+}
+
+class _LanRelay {
+  _LanRelay(this.server, this.host, this.token, this.entry, this.ownsStream);
+
+  final HttpServer server;
+  final String host, token;
+  final _RegisteredStream entry;
+  final bool ownsStream;
+
+  // Never accept client-supplied upstream URLs with the stream's private headers.
+  final targets = <(String, String), String>{};
+  int _nextId = 0;
+
+  // Keep one previous window for in-flight requests as live playlists refresh.
+  final _windows = <String, Queue<List<(String, String)>>>{};
+
+  String Function(String, String) beginPlaylist(String playlist) {
+    final windows = _windows.putIfAbsent(playlist, Queue.new);
+    if (windows.length == 2) {
+      for (final key in windows.removeFirst()) {
+        targets.remove(key);
+      }
+    }
+    final current = <(String, String)>[];
+    windows.add(current);
+    return (path, url) {
+      final id = (++_nextId).toString();
+      current.add((path, id));
+      targets[(path, id)] = url;
+      return id;
+    };
+  }
+
+  bool allows(Uri uri) {
+    final candidate = switch (uri.pathSegments) {
+      ['s', final id] || ['s', final id, _] => id,
+      ['hls.m3u8'] ||
+      ['hls', 'seg'] ||
+      ['stream.mp4'] => uri.queryParameters['token'],
+      _ => null,
+    };
+    if (candidate == null || candidate.length != token.length) return false;
+    var difference = 0;
+    for (var i = 0; i < token.length; i++) {
+      difference |= candidate.codeUnitAt(i) ^ token.codeUnitAt(i);
+    }
+    return difference == 0;
   }
 }

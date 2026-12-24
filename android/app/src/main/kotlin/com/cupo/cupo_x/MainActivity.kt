@@ -182,6 +182,10 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "beginSession", "endSession" -> result.success(null)
+                    "setKeepScreenOn" -> {
+                        applyKeepScreenOn(call.argument<Boolean>("enabled") ?: false)
+                        result.success(null)
+                    }
                     "getBrightness" -> result.success(readScreenBrightness())
                     "setBrightness" -> {
                         val raw = (call.argument<Number>("brightness"))?.toDouble() ?: 0.5

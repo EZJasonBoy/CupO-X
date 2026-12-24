@@ -15,6 +15,16 @@ class PlayerDeviceControls {
 
   final MethodChannel _channel;
 
+  Future<void> setKeepScreenOn(bool enabled) async {
+    try {
+      await _channel.invokeMethod<void>('setKeepScreenOn', {'enabled': enabled});
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   Future<bool> requestAudioFocus() async {
     try {
       return await _channel.invokeMethod<bool>('requestAudioFocus') ?? false;

@@ -519,8 +519,15 @@ private final class CupoPlayerControlsController: NSObject {
         _ = self.ensureHiddenVolumeView()
         result(nil)
       }
+    case "setKeepScreenOn":
+      let enabled = args?["enabled"] as? Bool ?? false
+      DispatchQueue.main.async {
+        UIApplication.shared.isIdleTimerDisabled = enabled
+        result(nil)
+      }
     case "endSession":
       DispatchQueue.main.async { [weak self] in
+        UIApplication.shared.isIdleTimerDisabled = false
         guard let self else {
           result(nil)
           return
