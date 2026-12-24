@@ -461,10 +461,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun detectAndroidTv(): Boolean = try {
         val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+            packageManager.hasSystemFeature("android.software.leanback_only") ||
             !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
     } catch (e: RuntimeException) {
         Log.w(TAG, "TV detection failed: ${e.javaClass.simpleName}")

@@ -1,4 +1,4 @@
-import 'dart:async' show TimeoutException;
+import 'dart:async' show Completer, TimeoutException;
 import 'dart:convert';
 import 'dart:io';
 
@@ -1795,6 +1795,24 @@ module.exports = {
         await req.response.close();
       });
 
+      Future<void> closeSession(SourceManager manager, CatPawBundleHost host) async {
+        // Import and refresh return before the background home request finishes.
+        if (manager.isLoadingHome) {
+          final done = Completer<void>();
+          void onHomeChanged() {
+            if (manager.isLoadingHome) return;
+            manager.removeListener(onHomeChanged);
+            done.complete();
+          }
+
+          manager.addListener(onHomeChanged);
+          await done.future;
+        }
+        // SourceManager.dispose starts engine cleanup without awaiting it.
+        await host.dispose();
+        manager.dispose();
+      }
+
       final host1 = CatPawBundleHost(cacheRoot: cacheDir1);
       final storage1 = StorageService(supportDirectory: supportDir);
       await storage1.init();
@@ -1808,6 +1826,7 @@ module.exports = {
       );
       await manager1.init();
 
+      late final CatPawBundleHost host2;
       SourceManager? manager2;
       try {
         // Fresh 0-preset state starts empty
@@ -1829,10 +1848,9 @@ module.exports = {
         expect(storage1.getSites(), hasLength(2));
 
         // 2. Simulate full cold restart: tear down first manager & host completely
-        manager1.dispose();
-        await host1.dispose();
+        await closeSession(manager1, host1);
 
-        final host2 = CatPawBundleHost(cacheRoot: cacheDir2);
+        host2 = CatPawBundleHost(cacheRoot: cacheDir2);
         final storage2 = StorageService(supportDirectory: supportDir);
         await storage2.init();
         manager2 = SourceManager(
@@ -1850,6 +1868,7 @@ module.exports = {
         expect(manager2.activeSite?.key, 'nodejs_live_vod');
 
         await manager2.loadHome(forceRefresh: true);
+        expect(manager2.homeError, isEmpty);
         expect(manager2.homeData.items, hasLength(1));
         expect(manager2.homeData.items.single.title, '冷启复现片');
 
@@ -1870,7 +1889,7 @@ module.exports = {
         expect(md5FetchCount, greaterThan(beforeRefresh));
         expect(manager2.activeSite?.key, 'nodejs_live_vod');
       } finally {
-        manager2?.dispose();
+        if (manager2 != null) await closeSession(manager2, host2);
         await server.close(force: true);
         for (final d in [supportDir, cacheDir1, cacheDir2]) {
           if (d.existsSync()) await d.delete(recursive: true);

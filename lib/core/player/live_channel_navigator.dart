@@ -225,7 +225,8 @@ abstract final class LiveChannelNavigator {
         return LiveRemoteAction.zapNext;
       }
       if (key == LogicalKeyboardKey.escape ||
-          key == LogicalKeyboardKey.browserBack) {
+          key == LogicalKeyboardKey.browserBack ||
+          key == LogicalKeyboardKey.goBack) {
         return osdVisible ? LiveRemoteAction.hideOsd : LiveRemoteAction.back;
       }
       if (_isOsdTraversalOrActivateKey(key)) {
@@ -262,7 +263,8 @@ abstract final class LiveChannelNavigator {
       return LiveRemoteAction.playPause;
     }
     if (key == LogicalKeyboardKey.escape ||
-        key == LogicalKeyboardKey.browserBack) {
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.goBack) {
       return LiveRemoteAction.back;
     }
     return LiveRemoteAction.ignored;

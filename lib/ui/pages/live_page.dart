@@ -79,7 +79,7 @@ class _LivePageState extends State<LivePage> {
   @override
   void didUpdateWidget(covariant LivePage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.isActiveTab && widget.isActiveTab) {
+    if (!oldWidget.isActiveTab && widget.isActiveTab && !_isPlayerRouteOpen) {
       // User just navigated into the Live tab from another tab: arm one-shot
       // auto-play for this visit.
       _autoPlayArmedForVisit = true;
@@ -264,6 +264,7 @@ class _LivePageState extends State<LivePage> {
         }
       } finally {
         _isPlayerRouteOpen = false;
+        _autoPlayArmedForVisit = false;
       }
     } else {
       _isPlayerRouteOpen = false;

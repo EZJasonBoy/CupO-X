@@ -103,6 +103,9 @@ abstract final class CupoDeviceProfile {
   @visibleForTesting
   static bool? debugOverrideIsMobileTouch;
 
+  @visibleForTesting
+  static bool? debugOverrideManagePhoneOrientation;
+
   /// Query the native profile once. Older Android hosts only expose isAndroidTv.
   static Future<void> init() async {
     if (_initialized) return;
@@ -155,6 +158,39 @@ abstract final class CupoDeviceProfile {
     return Platform.isIOS || Platform.isAndroid;
   }
 
+  /// Only phones should change orientation and system UI during playback.
+  static bool shouldManagePhoneOrientationForPlatform({
+    required bool isTv,
+    required bool isIos,
+    required bool isAndroid,
+    required Size viewportSize,
+  }) {
+    if (isTv || (!isIos && !isAndroid)) return false;
+    if (viewportSize.shortestSide >= 600) return false;
+    // Some Android boxes report a touchscreen and no TV features.
+    if (isAndroid &&
+        viewportSize.width >= CupoBreakpoints.wide &&
+        viewportSize.width > viewportSize.height) {
+      return false;
+    }
+    return true;
+  }
+
+  static bool canManagePhoneOrientation(
+    BuildContext context, {
+    Size? viewportSize,
+  }) {
+    final override = debugOverrideManagePhoneOrientation;
+    if (override != null) return override;
+    if (kIsWeb) return false;
+    return shouldManagePhoneOrientationForPlatform(
+      isTv: isTvMode(context),
+      isIos: Platform.isIOS,
+      isAndroid: Platform.isAndroid,
+      viewportSize: viewportSize ?? MediaQuery.sizeOf(context),
+    );
+  }
+
   @visibleForTesting
   static void resetForTesting() {
     debugOverrideIsTv = null;
@@ -166,6 +202,7 @@ abstract final class CupoDeviceProfile {
     _sdkInt = null;
     _deviceModel = '';
     debugOverrideIsMobileTouch = null;
+    debugOverrideManagePhoneOrientation = null;
     _nativeIsAndroidTv = null;
     _initialized = false;
   }

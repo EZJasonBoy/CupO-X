@@ -47,9 +47,11 @@ class CupoShell extends StatefulWidget {
   const CupoShell({
     super.key,
     required this.sourceManager,
+    this.onOpenLivePlayer,
   });
 
   final SourceManager sourceManager;
+  final LivePlayerLauncher? onOpenLivePlayer;
 
   @override
   State<CupoShell> createState() => _CupoShellState();
@@ -104,6 +106,8 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
   final FocusNode _siteSwitchNode =
       FocusNode(debugLabel: 'CupoRailSiteSwitch');
 
+  // Reparent all tabs when orientation changes the shell layout.
+  final GlobalKey _tabStackKey = GlobalKey(debugLabel: 'CupoTabStack');
   final GlobalKey<BrowsePageState> _browsePageKey =
       GlobalKey<BrowsePageState>();
   final GlobalKey<SearchPageState> _searchPageKey =
@@ -930,6 +934,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
       else
         LivePage(
           sourceManager: widget.sourceManager,
+          onOpenLivePlayer: widget.onOpenLivePlayer,
           isActiveTab: _selectedIndex == 4 && !_railFocused,
           onGoSettings: () =>
               _selectTab(5, closeRail: true, focusContent: true),
@@ -959,6 +964,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
     ];
 
     final bodyContent = IndexedStack(
+      key: _tabStackKey,
       index: _selectedIndex,
       children: pages,
     );

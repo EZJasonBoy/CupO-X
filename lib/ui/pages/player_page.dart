@@ -91,6 +91,16 @@ class PlayerPage extends StatefulWidget {
 
   bool get isLiveMode => vod == null;
 
+  static int _orientationEpoch = 0;
+  static Timer? _orientationReleaseTimer;
+
+  @visibleForTesting
+  static void resetOrientationStateForTesting() {
+    _orientationReleaseTimer?.cancel();
+    _orientationReleaseTimer = null;
+    _orientationEpoch++;
+  }
+
   @visibleForTesting
   static void debugPlayback(
     State<PlayerPage> state, {
@@ -318,10 +328,13 @@ class _PlayerPageState extends State<PlayerPage> {
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
-  bool get _shouldManageMobileOrientation =>
-      !kIsWeb &&
-      (Platform.isIOS ||
-          (Platform.isAndroid && !CupoDeviceProfile.isAndroidTvNative));
+
+  bool _orientationInitialized = false;
+  bool _managesPhoneOrientation = false;
+  bool _enteredFromPortrait = false;
+  bool _isLandscapeLocked = false;
+  bool _didSetPreferredOrientations = false;
+  bool _didEnterImmersive = false;
 
   void _initEpisode() {
     _routeIndex = widget.initialRouteIndex;
@@ -397,7 +410,6 @@ class _PlayerPageState extends State<PlayerPage> {
         _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
       }
     }
-    _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
 
     if (!widget.isLiveMode) {
@@ -1976,19 +1988,79 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  void _enterImmersiveIfMobile() {
-    if (!_shouldManageMobileOrientation) return;
-    SystemChrome.setPreferredOrientations(const [
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_orientationInitialized) return;
+    _orientationInitialized = true;
+    _initMobileOrientationAndImmersive();
+  }
+
+  void _initMobileOrientationAndImmersive() {
+    final size = MediaQuery.maybeSizeOf(context);
+    if (size == null) return;
+    _managesPhoneOrientation = CupoDeviceProfile.canManagePhoneOrientation(
+      context,
+      viewportSize: size,
+    );
+    if (!_managesPhoneOrientation) return;
+
+    PlayerPage._orientationReleaseTimer?.cancel();
+    PlayerPage._orientationEpoch++;
+    _enteredFromPortrait = size.height > size.width;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _didEnterImmersive = true;
+    if (_enteredFromPortrait) _setPhoneOrientation(landscape: true);
+  }
+
+  void _setPhoneOrientation({required bool landscape}) {
+    _isLandscapeLocked = landscape;
+    _didSetPreferredOrientations = true;
+    SystemChrome.setPreferredOrientations(
+      landscape
+          ? const [
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : const [DeviceOrientation.portraitUp],
+    );
+  }
+
+  // With no lock, a phone that entered in landscape still follows the sensor.
+  bool get _phoneIsLandscape => _didSetPreferredOrientations
+      ? _isLandscapeLocked
+      : MediaQuery.orientationOf(context) == Orientation.landscape;
+
+  void _togglePhoneOrientation() {
+    _setPhoneOrientation(landscape: !_phoneIsLandscape);
+    _showHudHint(_isLandscapeLocked ? '已切换横屏' : '已切换竖屏');
+    _wakeOsd();
   }
 
   void _restoreMobileOrientation() {
-    if (!_shouldManageMobileOrientation) return;
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setPreferredOrientations(const []);
+    if (!_managesPhoneOrientation) return;
+    if (_didEnterImmersive) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    if (!_didSetPreferredOrientations) return;
+
+    PlayerPage._orientationReleaseTimer?.cancel();
+    final epoch = ++PlayerPage._orientationEpoch;
+    if (!_enteredFromPortrait) {
+      SystemChrome.setPreferredOrientations(const []);
+      return;
+    }
+
+    // Rotate back first, then let the system resume its own rotation policy.
+    SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+    PlayerPage._orientationReleaseTimer = Timer(
+      const Duration(milliseconds: 350),
+      () {
+        if (PlayerPage._orientationEpoch != epoch) return;
+        PlayerPage._orientationReleaseTimer = null;
+        SystemChrome.setPreferredOrientations(const []);
+      },
+    );
   }
 
   void _syncDesktopFullscreenState() {
@@ -2393,6 +2465,14 @@ class _PlayerPageState extends State<PlayerPage> {
     } else {
       await _loadCurrentMedia();
     }
+  }
+
+  void _handleBackButtonPressed() {
+    if (_castDevice != null && _castMode.requiresForeground) {
+      unawaited(_confirmRelayExit());
+      return;
+    }
+    Navigator.of(context).pop();
   }
 
   Future<void> _confirmRelayExit() async {
@@ -3246,9 +3326,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _hideOsdAndRestoreFocus() {
     _osdTimer?.cancel();
-    if (_osdVisible) {
-      setState(() => _showOsd = false);
-    }
+    setState(() {
+      _showOsd = false;
+      _osdChildFocused = false;
+    });
     if (mounted && _keyboardFocusNode.canRequestFocus) {
       _keyboardFocusNode.requestFocus();
     }
@@ -3452,7 +3533,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     if (_castDevice != null) {
       if (!isBackKey) return KeyEventResult.ignored;
-      Navigator.of(context).maybePop();
+      _handleBackButtonPressed();
       return KeyEventResult.handled;
     }
     if (repeat && errorVisible) return KeyEventResult.ignored;
@@ -3467,7 +3548,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_isDesktop && _isDesktopFullscreen) {
           _toggleDesktopFullscreen();
         } else {
-          Navigator.of(context).maybePop();
+          _handleBackButtonPressed();
         }
         return KeyEventResult.handled;
       }
@@ -3577,7 +3658,7 @@ class _PlayerPageState extends State<PlayerPage> {
           if (_isDesktop && _isDesktopFullscreen) {
             _toggleDesktopFullscreen();
           } else {
-            Navigator.of(context).maybePop();
+            _handleBackButtonPressed();
           }
           return KeyEventResult.handled;
         case LiveRemoteAction.ignored:
@@ -3629,7 +3710,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_isDesktop && _isDesktopFullscreen) {
           _toggleDesktopFullscreen();
         } else {
-          Navigator.of(context).maybePop();
+          _handleBackButtonPressed();
         }
       case VodRemoteAction.ignored:
         if (focusedOnOsdChild) _scheduleOsdAutoHide();
@@ -4613,8 +4694,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final interceptRelay = cast != null && _castMode.requiresForeground;
     final screenW = MediaQuery.sizeOf(context).width;
     final errorVisible = _errorMessage.isNotEmpty;
+    final isMobileTouch = CupoDeviceProfile.isMobileTouch(context);
     final interceptBackToHideOsd =
-        cast == null && _showOsd && _osdChildFocused && !errorVisible;
+        !isMobileTouch &&
+        cast == null &&
+        _showOsd &&
+        _osdChildFocused &&
+        !errorVisible;
 
     return PopScope(
       canPop:
@@ -4735,12 +4821,14 @@ class _PlayerPageState extends State<PlayerPage> {
                                 ),
                               ),
                               const SizedBox(width: 12),
-                              Text(
-                                _isResolving ? _resolvingHint : status.$2,
-                                style: const TextStyle(
-                                  color: CupoColors.textPrimary,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w500,
+                              Flexible(
+                                child: Text(
+                                  _isResolving ? _resolvingHint : status.$2,
+                                  style: const TextStyle(
+                                    color: CupoColors.textPrimary,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
                               ),
                             ],
@@ -4808,7 +4896,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
 
-                if (CupoDeviceProfile.isMobileTouch(context) && !errorVisible)
+                if (isMobileTouch && !errorVisible)
                   _buildLockButton(),
                 if (_nextEpisodeCountdownSec > 0 && !errorVisible)
                   IgnorePointer(
@@ -5184,6 +5272,140 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _buildTopBar() {
+    final controls = <Widget>[
+      IconButton(
+        key: const ValueKey('player_back_btn'),
+        constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+        onPressed: _handleBackButtonPressed,
+        icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+        color: Colors.white,
+        tooltip: '返回',
+      ),
+      const SizedBox(width: 6),
+      Expanded(
+        child: Text(
+          _displayTitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+      if (_managesPhoneOrientation && _castDevice == null)
+        IconButton(
+          key: const ValueKey('player_osd_rotate_btn'),
+          tooltip: _phoneIsLandscape ? '切换竖屏' : '切换横屏',
+          onPressed: _togglePhoneOrientation,
+          icon: const Icon(
+            Icons.screen_rotation_rounded,
+            size: 20,
+            color: Colors.white,
+          ),
+        ),
+      if (!CupoDeviceProfile.isTvMode(context))
+        IconButton(
+          key: const ValueKey('player_cast_btn'),
+          tooltip: _castDevice == null ? '投屏' : '投屏中',
+          onPressed: _castDevice == null && !_isResolving
+              ? _pickCastDevice
+              : null,
+          icon: Icon(
+            _castDevice == null
+                ? Icons.cast_rounded
+                : Icons.cast_connected_rounded,
+            color: _castDevice == null ? Colors.white : CupoColors.success,
+          ),
+        ),
+    ];
+    final badges = <Widget>[
+      if (_castDevice == null) ...[
+        ValueListenableBuilder(
+          valueListenable: _telemetry,
+          builder: (_, badge, _) {
+            if (badge.$2.isEmpty) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: badge.$1
+                      ? CupoColors.gold.withValues(alpha: 0.22)
+                      : Colors.white.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: badge.$1
+                        ? CupoColors.gold.withValues(alpha: 0.5)
+                        : CupoColors.hairline,
+                  ),
+                ),
+                child: Text(
+                  badge.$2,
+                  style: TextStyle(
+                    color: badge.$1 ? CupoColors.gold : CupoColors.textPrimary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+        if (_hwdecBadge != null && !_isNativeEdrActive)
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Text(
+              _hwdecBadge!,
+              key: const Key('player_hwdec_badge'),
+              style: const TextStyle(color: Colors.white, fontSize: 11),
+            ),
+          ),
+        if (_qualityLabel.isNotEmpty)
+          InkWell(
+            onTap: _canSwitchQualityOrRoute ? _showQualityAndRouteSheet : null,
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: _qualityLabel.contains('4K')
+                    ? CupoColors.red.withValues(alpha: 0.9)
+                    : Colors.white.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      _qualityLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (_canSwitchQualityOrRoute) ...[
+                    const SizedBox(width: 3),
+                    const Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 14,
+                      color: Colors.white,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+      ],
+    ];
+    final compact =
+        _managesPhoneOrientation && MediaQuery.sizeOf(context).width < 600;
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -5196,124 +5418,20 @@ class _PlayerPageState extends State<PlayerPage> {
         bottom: false,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              IconButton(
-                onPressed: () => Navigator.of(context).maybePop(),
-                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-                color: Colors.white,
-                tooltip: '返回',
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  _displayTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-              if (!CupoDeviceProfile.isTvMode(context))
-                IconButton(
-                  key: const ValueKey('player_cast_btn'),
-                  tooltip: _castDevice == null ? '投屏' : '投屏中',
-                  onPressed: _castDevice == null && !_isResolving ? _pickCastDevice : null,
-                  icon: Icon(_castDevice == null ? Icons.cast_rounded : Icons.cast_connected_rounded,
-                      color: _castDevice == null ? Colors.white : CupoColors.success),
-                ),
-              if (_castDevice == null)
-              ValueListenableBuilder(
-                valueListenable: _telemetry,
-                builder: (_, badge, _) {
-                  if (badge.$2.isEmpty) return const SizedBox.shrink();
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: badge.$1
-                            ? CupoColors.gold.withValues(alpha: 0.22)
-                            : Colors.white.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: badge.$1
-                              ? CupoColors.gold.withValues(alpha: 0.5)
-                              : CupoColors.hairline,
-                        ),
-                      ),
-                      child: Text(
-                        badge.$2,
-                        style: TextStyle(
-                          color: badge.$1
-                              ? CupoColors.gold
-                              : CupoColors.textPrimary,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
+          child: compact
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Row(children: controls),
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      runSpacing: 4,
+                      children: badges,
                     ),
-                  );
-                },
-              ),
-              if (_castDevice == null && _hwdecBadge != null && !_isNativeEdrActive)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: Text(
-                    _hwdecBadge!,
-                    key: const Key('player_hwdec_badge'),
-                    style: const TextStyle(color: Colors.white, fontSize: 11),
-                  ),
-                ),
-              if (_qualityLabel.isNotEmpty && _castDevice == null)
-                InkWell(
-                  onTap: _canSwitchQualityOrRoute
-                      ? _showQualityAndRouteSheet
-                      : null,
-                  borderRadius: BorderRadius.circular(8),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _qualityLabel.contains('4K')
-                          ? CupoColors.red.withValues(alpha: 0.9)
-                          : Colors.white.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _qualityLabel,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (_canSwitchQualityOrRoute) ...[
-                          const SizedBox(width: 3),
-                          const Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 14,
-                            color: Colors.white,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          ),
+                  ],
+                )
+              : Row(children: [...controls, ...badges]),
         ),
       ),
     );
