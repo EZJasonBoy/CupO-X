@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../utils/crash_blackbox.dart';
+
 class MediaChapter {
   const MediaChapter({required this.index, required this.title, required this.startMs});
 
@@ -147,6 +149,49 @@ class SeekRepeatAccelerator {
   void reset() => _repeats = 0;
 }
 
+abstract final class MpvRenderDiagnostics {
+  static final _renderPrefix = RegExp(
+    r'(?:^|[/_\-\s:])(?:vo|gpu|egl|mediacodec|vd)(?:$|[/_\-\s:])',
+    caseSensitive: false,
+  );
+  static final _path = RegExp(r'(?:[a-zA-Z]:[\\/]|(?<!\w)/|\\\\)[^\r\n]*');
+  static final _field = RegExp(r'^[a-zA-Z0-9_,+-]+$');
+
+  static bool shouldRecordDiagnosticLog({required String prefix, required String level}) =>
+      const {'warn', 'warning', 'error', 'fatal'}.contains(level.trim().toLowerCase()) &&
+      _renderPrefix.hasMatch(prefix.trim());
+
+  static String formatDiagnosticLog({
+    required String prefix,
+    required String level,
+    required String text,
+  }) {
+    final clean = CrashBlackBox.sanitize('$prefix $level $text')
+        .replaceAll(_path, '<path>')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return String.fromCharCodes(clean.runes.take(120));
+  }
+
+  static String _value(String? raw) {
+    final value = raw?.trim() ?? '';
+    return _field.hasMatch(value) ? value : '?';
+  }
+
+  static String formatRenderSnapshot({
+    required String configuredVo,
+    String? currentVo,
+    required String configuredHwdec,
+    String? currentHwdec,
+    int? width,
+    int? height,
+    String? pixelFormat,
+    String? hwPixelFormat,
+  }) => 'vo=${_value(configuredVo)}(cur=${_value(currentVo)}) '
+      'hwdec=${_value(configuredHwdec)}(cur=${_value(currentHwdec)}) '
+      '${width ?? '?'}x${height ?? '?'} pix=${_value(pixelFormat)}/${_value(hwPixelFormat)}';
+}
+
 /// Shared native playback options for both VOD and live streams.
 abstract final class MpvNativeConfig {
   static List<String> buildSeekCommand(Duration target, {required bool exact}) => [
@@ -182,7 +227,27 @@ abstract final class MpvNativeConfig {
       'http_persistent=0,max_reload=5,'
       'protocol_whitelist=[file,http,https,tcp,tls,crypto,data,udp,rtp]';
 
-  static String preferredHwdec({required bool hardwareDecode, required bool isAndroid}) {
+  static const String androidVoGpu = 'gpu';
+  static const String androidVoMediacodecEmbed = 'mediacodec_embed';
+
+  static String normalizeAndroidVideoOutput(String? raw) =>
+      raw?.trim().toLowerCase() == androidVoMediacodecEmbed
+          ? androidVoMediacodecEmbed
+          : androidVoGpu;
+
+  static String? preferredVo({
+    required bool isAndroid,
+    String androidVideoOutput = androidVoGpu,
+  }) => isAndroid ? normalizeAndroidVideoOutput(androidVideoOutput) : null;
+
+  static String preferredHwdec({
+    required bool hardwareDecode,
+    required bool isAndroid,
+    String androidVideoOutput = androidVoGpu,
+  }) {
+    if (isAndroid && normalizeAndroidVideoOutput(androidVideoOutput) == androidVoMediacodecEmbed) {
+      return 'mediacodec';
+    }
     if (!hardwareDecode) return 'no';
     return isAndroid ? 'mediacodec,mediacodec-copy' : 'auto-safe';
   }
@@ -194,6 +259,7 @@ abstract final class MpvNativeConfig {
     required int streamBufferBytes,
     required bool hardwareDecode,
     bool isAndroid = false,
+    String androidVideoOutput = androidVoGpu,
     required String aspectOverride,
     required String keepAspect,
     required String panscan,
@@ -211,7 +277,11 @@ abstract final class MpvNativeConfig {
     'load-unsafe-playlists': 'yes',
     'stream-lavf-o': defaultStreamLavfOptions,
     'demuxer-lavf-o': defaultDemuxerLavfOptions,
-    'hwdec': preferredHwdec(hardwareDecode: hardwareDecode, isAndroid: isAndroid),
+    'hwdec': preferredHwdec(
+      hardwareDecode: hardwareDecode,
+      isAndroid: isAndroid,
+      androidVideoOutput: androidVideoOutput,
+    ),
     'hr-seek': 'no',
     'video-aspect-override': aspectOverride,
     'keepaspect': keepAspect,
@@ -222,12 +292,13 @@ abstract final class MpvNativeConfig {
     'audio-channels': audioChannels == 'stereo' ? 'stereo' : 'auto-safe',
     'sub-scale': subtitleScale.clamp(0.75, 1.5).toStringAsFixed(2),
     'sub-pos': subtitlePos.clamp(70, 100).toString(),
-    if (isAndroid) ...{
+    if (isAndroid && normalizeAndroidVideoOutput(androidVideoOutput) == androidVoGpu) ...{
       'scale': 'bilinear',
       'dscale': 'bilinear',
       'cscale': 'bilinear',
       'dither-depth': 'no',
       'framedrop': 'vo',
+      if (!hardwareDecode) 'gpu-dumb-mode': 'yes',
     },
   };
 

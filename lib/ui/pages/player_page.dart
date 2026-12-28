@@ -143,6 +143,11 @@ class _PlayerPageState extends State<PlayerPage> {
     isLiveMode: widget.isLiveMode,
   );
   VideoController? _videoController;
+  late final String _androidVideoOutputMode;
+  late final String _configuredHwdec;
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+  bool get _isAndroidMediacodecEmbed =>
+      _isAndroid && _androidVideoOutputMode == MpvNativeConfig.androidVoMediacodecEmbed;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
   final _osdPrimaryFocusNode = FocusNode(debugLabel: 'PlayerOsdPlayPause');
@@ -364,6 +369,9 @@ class _PlayerPageState extends State<PlayerPage> {
     super.initState();
     CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'enter mode=${widget.isLiveMode ? "live" : "vod"}');
     final storage = widget.sourceManager.storage;
+    _androidVideoOutputMode = _isAndroid && storage.isInitialized
+        ? storage.androidVideoOutputMode
+        : MpvNativeConfig.androidVoGpu;
     _initEpisode();
     _speed = storage.defaultSpeed;
     _aspectMode = storage.aspectRatioMode;
@@ -389,19 +397,24 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
       _player = player;
+      final hardwareDecode = storage.hardwareDecode;
+      _configuredHwdec = MpvNativeConfig.preferredHwdec(
+        hardwareDecode: hardwareDecode,
+        isAndroid: _isAndroid,
+        androidVideoOutput: _androidVideoOutputMode,
+      );
       _videoController = VideoController(
         player,
         configuration: VideoControllerConfiguration(
-          enableHardwareAcceleration: storage.hardwareDecode,
-          hwdec: MpvNativeConfig.preferredHwdec(
-            hardwareDecode: storage.hardwareDecode,
-            isAndroid: !kIsWeb && Platform.isAndroid,
+          enableHardwareAcceleration: _isAndroidMediacodecEmbed || hardwareDecode,
+          vo: MpvNativeConfig.preferredVo(
+            isAndroid: _isAndroid,
+            androidVideoOutput: _androidVideoOutputMode,
           ),
+          hwdec: _configuredHwdec,
         ),
       );
-      _mpvTuningFuture = _configureNativeMpv(
-        hardwareDecode: storage.hardwareDecode,
-      );
+      _mpvTuningFuture = _configureNativeMpv(hardwareDecode: hardwareDecode);
 
       if (_useAudioFocus) {
         _deviceControls.setAudioFocusLostHandler(({required isTransient}) {
@@ -440,7 +453,8 @@ class _PlayerPageState extends State<PlayerPage> {
       demuxerBackBytes: _mpvBuffers.demuxerBackBytes,
       streamBufferBytes: _mpvBuffers.streamBufferBytes,
       hardwareDecode: hardwareDecode,
-      isAndroid: !kIsWeb && Platform.isAndroid,
+      isAndroid: _isAndroid,
+      androidVideoOutput: _androidVideoOutputMode,
       aspectOverride: spec.mpvAspectOverride,
       keepAspect: spec.mpvKeepAspect,
       panscan: spec.mpvPanscan,
@@ -694,7 +708,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     final platform = _player?.platform;
     if (platform is NativePlayer) {
-      await _setMpvProperty(platform, 'sub-visibility', decision.mpvSubVisibility);
+      final visibility = _isAndroidMediacodecEmbed ? 'no' : decision.mpvSubVisibility;
+      await _setMpvProperty(platform, 'sub-visibility', visibility);
       await _setMpvProperty(platform, 'sub-ass', decision.mpvSubAss);
     }
     if (_isDisposing || !mounted) return;
@@ -1055,7 +1070,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Future<void> _readMediaProperty({required bool chapters}) async {
+  Future<void> _readMediaProperty({required bool chapters, VideoParams? videoParams}) async {
     if (_isDisposing || !mounted || _isNativeEdrActive) return;
     final platform = _player?.platform;
     if (platform is! NativePlayer || platform.disposed) return;
@@ -1075,9 +1090,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
     markQuery(retry: false);
     final name = chapters ? 'chapter-list' : 'hwdec-current';
-    String? raw;
+    final snapshot = _isAndroid && firstRead ? videoParams : null;
+    String? raw, currentVo;
     try {
       raw = await platform.getProperty(name);
+      if (snapshot != null) currentVo = await platform.getProperty('current-vo');
     } on AssertionError catch (error) {
       if (!_isDisposing && mounted) debugPrint('[PlayerPage] $name: ${error.runtimeType}');
     } on Exception catch (error) {
@@ -1092,6 +1109,18 @@ class _PlayerPageState extends State<PlayerPage> {
       if (parsed.isEmpty && firstRead) markQuery(retry: true);
       if (parsed.isNotEmpty) _chapters.value = parsed;
     } else {
+      if (snapshot != null) {
+        CrashBlackBox.instance.recordBreadcrumb('VIDEO', MpvRenderDiagnostics.formatRenderSnapshot(
+          configuredVo: _androidVideoOutputMode,
+          currentVo: currentVo,
+          configuredHwdec: _configuredHwdec,
+          currentHwdec: raw,
+          width: snapshot.w,
+          height: snapshot.h,
+          pixelFormat: snapshot.pixelformat,
+          hwPixelFormat: snapshot.hwPixelformat,
+        ));
+      }
       final backend = raw?.trim().toLowerCase() ?? '';
       if (firstRead && (backend.isEmpty || backend == 'auto')) markQuery(retry: true);
       if (raw == null) return;
@@ -1167,6 +1196,29 @@ class _PlayerPageState extends State<PlayerPage> {
   void _bindPlayerStreams() {
     final player = _player;
     if (player == null) return;
+    if (_isAndroid) {
+      var token = -1, count = 0;
+      var previous = '';
+      final elapsed = Stopwatch();
+      _subs.add(player.stream.log.listen((log) {
+        if (_isDisposing || !mounted) return;
+        if (token != _openMediaToken) {
+          token = _openMediaToken;
+          count = 0;
+          previous = '';
+        }
+        if (count >= 6 || (count > 0 && elapsed.elapsedMilliseconds < 1000)) return;
+        if (!MpvRenderDiagnostics.shouldRecordDiagnosticLog(prefix: log.prefix, level: log.level)) return;
+        final detail = MpvRenderDiagnostics.formatDiagnosticLog(
+          prefix: log.prefix, level: log.level, text: log.text,
+        );
+        if (detail == previous) return;
+        previous = detail;
+        count++;
+        elapsed..reset()..start();
+        CrashBlackBox.instance.recordBreadcrumb('MPV', detail);
+      }));
+    }
     _subs.add(
       player.stream.tracks.listen((tracks) {
         if (_isDisposing || !mounted) return;
@@ -1267,7 +1319,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted) return;
         if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
-          unawaited(_readMediaProperty(chapters: false));
+          unawaited(_readMediaProperty(chapters: false, videoParams: vp));
           if (!widget.isLiveMode && _chapterQuery.retry && _chapterQuery.token == _openMediaToken) {
             unawaited(_readMediaProperty(chapters: true));
           }
@@ -1499,7 +1551,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _syncDoviCorrection() async {
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || _isAndroidMediacodecEmbed) return;
     if (widget.isLiveMode || _castDevice != null) return;
 
     final seq = _loadSeq;

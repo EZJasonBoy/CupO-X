@@ -9,6 +9,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
+import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/sources/catpaw_bundle_host.dart';
 import '../../core/sources/lan_push_server.dart';
@@ -591,6 +592,10 @@ class _SettingsPageState extends State<SettingsPage> {
     final isWide = CupoBreakpoints.isWide(context);
     final storage = widget.sourceManager.storage;
     final initialized = storage.isInitialized;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
+    final androidVo = isAndroid && initialized
+        ? storage.androidVideoOutputMode
+        : MpvNativeConfig.androidVoGpu;
     final sync = widget.sourceManager.lanHistorySync;
     final sites = widget.sourceManager.sites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
@@ -1069,6 +1074,37 @@ class _SettingsPageState extends State<SettingsPage> {
                         if (mounted) setState(() {});
                       },
                     ),
+                    if (isAndroid) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          const Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('Android 视频渲染模式',
+                                  style: TextStyle(color: CupoColors.textPrimary, fontSize: 14)),
+                              Text('投影/电视有声音但黑屏时切至硬件直出',
+                                  style: TextStyle(color: CupoColors.textSecondary, fontSize: 12)),
+                            ],
+                          ),
+                          for (final (mode, label) in const [
+                            (MpvNativeConfig.androidVoGpu, 'GPU 渲染'),
+                            (MpvNativeConfig.androidVoMediacodecEmbed, '硬件直出（黑屏兼容）'),
+                          ])
+                            CupoFocusPill(
+                              label: label,
+                              selected: androidVo == mode,
+                              onSelect: () async {
+                                await storage.setAndroidVideoOutputMode(mode);
+                                if (mounted) setState(() {});
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 8),
                     _TvSwitchTile(
                       key: const ValueKey('settings_live_autoplay_switch'),
