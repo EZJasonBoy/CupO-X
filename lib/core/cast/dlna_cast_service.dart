@@ -75,6 +75,31 @@ class DlnaTransportInfo {
 }
 
 class DlnaCastService {
+  DlnaCastService({
+    this.ssdpPort = 1900,
+    this.unicastTargetsProvider,
+    this.multicastSender,
+  });
+
+  final int ssdpPort;
+  final Future<List<String>> Function()? unicastTargetsProvider;
+  final int Function(RawDatagramSocket, List<int>, InternetAddress, int)?
+  multicastSender;
+
+  static const _multicastHost = '239.255.255.250:1900';
+  static const _unicastSearchTargets = [
+    'urn:schemas-upnp-org:device:MediaRenderer:1',
+    'urn:schemas-upnp-org:service:AVTransport:1',
+    'ssdp:all',
+  ];
+
+  static String buildMSearchPayload({
+    required String hostHeader,
+    required String searchTarget,
+  }) =>
+      'M-SEARCH * HTTP/1.1\r\nHOST: $hostHeader\r\n'
+      'MAN: "ssdp:discover"\r\nMX: 2\r\nST: $searchTarget\r\n\r\n';
+
   static const _protectedHeaders = {
     'cookie',
     'authorization',
@@ -116,9 +141,15 @@ class DlnaCastService {
   static String selectBestLanIpv4ForTarget(
     List<({String interfaceName, String address})> candidates, {
     String? targetHost,
+  }) => _selectLanIpv4(candidates, targetHost: targetHost) ?? '127.0.0.1';
+
+  static String? _selectLanIpv4(
+    List<({String interfaceName, String address})> candidates, {
+    String? targetHost,
+    bool physicalLanOnly = false,
   }) {
     final target = InternetAddress.tryParse(targetHost ?? '')?.rawAddress;
-    var best = '127.0.0.1';
+    String? best;
     var bestScore = -1;
     for (final item in candidates) {
       final ip = item.address.trim();
@@ -151,6 +182,10 @@ class DlnaCastService {
           : bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31
           ? 200
           : 100;
+      if (physicalLanOnly &&
+          (virtual || name.startsWith('lo') || score == 100)) {
+        continue;
+      }
       if (virtual) {
         score -= 220;
       } else {
@@ -174,16 +209,36 @@ class DlnaCastService {
     return best;
   }
 
-  static Future<String> detectLocalLanIpv4ForTarget(String? targetHost) async {
+  static List<String> buildLanUnicastTargets(
+    List<({String interfaceName, String address})> candidates,
+  ) {
+    final ip = _selectLanIpv4(candidates, physicalLanOnly: true);
+    if (ip == null) return const [];
+    final prefix = ip.substring(0, ip.lastIndexOf('.') + 1);
+    final local = candidates.map((item) => item.address.trim()).toSet();
+    return [
+      for (var i = 1; i <= 254; i++)
+        if (!local.contains('$prefix$i')) '$prefix$i',
+    ];
+  }
+
+  static Future<List<({String interfaceName, String address})>>
+  _interfaces() async {
     final interfaces = await NetworkInterface.list(
       type: InternetAddressType.IPv4,
     );
-    return selectBestLanIpv4ForTarget([
+    return [
       for (final interface in interfaces)
         for (final ip in interface.addresses)
           (interfaceName: interface.name, address: ip.address),
-    ], targetHost: targetHost);
+    ];
   }
+
+  static Future<String> detectLocalLanIpv4ForTarget(String? targetHost) async =>
+      selectBestLanIpv4ForTarget(await _interfaces(), targetHost: targetHost);
+
+  static Future<List<String>> detectLocalUnicastTargets() async =>
+      buildLanUnicastTargets(await _interfaces());
 
   static String _text(XmlNode node, String name) =>
       node.descendantElements
@@ -234,6 +289,9 @@ class DlnaCastService {
   }
 
   RawDatagramSocket? _socket;
+  Completer<DlnaDevice?>? _manualProbeCompleter;
+  bool get hasActiveDiscoverySocket => _socket != null;
+  int get activeProbeCount => _probes.length;
   Timer? _retry, _finish;
   int _scan = 0;
   bool _disposed = false;
@@ -296,139 +354,312 @@ class DlnaCastService {
     }
   }
 
+  static final _locationHeader = RegExp(
+    r'^location:[ \t]*(\S+)',
+    multiLine: true,
+    caseSensitive: false,
+  );
+
+  Future<RawDatagramSocket?> _openSearchSocket(
+    int scan,
+    void Function(Uri) onLocation, {
+    void Function()? onError,
+  }) async {
+    final RawDatagramSocket socket;
+    try {
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    } on SocketException {
+      return null;
+    }
+    if (_scan != scan) {
+      socket.close();
+      return null;
+    }
+    _socket = socket;
+    socket.listen(
+      (event) {
+        if (event != RawSocketEvent.read) return;
+        while (_scan == scan && _socket == socket) {
+          final packet = socket.receive();
+          if (packet == null) break;
+          final location = _locationHeader
+              .firstMatch(latin1.decode(packet.data))
+              ?.group(1);
+          if (location == null) continue;
+          final uri = Uri.tryParse(location);
+          if (_http(uri)) onLocation(uri!);
+        }
+      },
+      onError: (Object error) {
+        if (_socket != socket) return;
+        // Dart closes the datagram socket after delivering a stream error.
+        _socket = null;
+        socket.close();
+        onError?.call();
+      },
+    );
+    return socket;
+  }
+
+  void _sendUnicast(
+    RawDatagramSocket socket,
+    InternetAddress address,
+    String host,
+  ) {
+    for (final st in _unicastSearchTargets) {
+      final data = ascii.encode(
+        buildMSearchPayload(hostHeader: host, searchTarget: st),
+      );
+      try {
+        socket.send(data, address, ssdpPort);
+      } on SocketException {
+        // One unreachable destination must not abort the rest of the batch.
+      }
+    }
+  }
+
   Future<void> discover({
     required void Function(DlnaDevice) onDevice,
     required void Function(String) onHint,
   }) async {
     stopDiscovery();
+    if (_disposed) return;
     final scan = _scan;
-    final locations = <String>{};
+    final locations = <Uri>{};
     final seen = <String>{};
-    void unavailable() {
+    var unicast = false;
+
+    void onLocation(Uri uri) async {
+      if (!locations.add(uri)) return;
+      final device = await _probe(uri);
+      if (_scan == scan && device != null && seen.add(device.dedupKey)) {
+        onDevice(device);
+      }
+    }
+
+    void bindFailed() {
       if (_scan != scan) return;
       stopDiscovery();
-      onHint('无法使用局域网组播，请手动输入电视 IP 或描述地址');
+      onHint('无法访问局域网，请在系统设置中允许本地网络权限，或手动输入电视/投影 IP');
     }
 
-    try {
-      final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      if (_disposed || scan != _scan) {
-        socket.close();
-        return;
-      }
-      _socket = socket;
-      socket.listen((event) async {
-        if (event != RawSocketEvent.read || _scan != scan) return;
-        final packet = socket.receive();
-        if (packet == null) return;
-        final reply = latin1.decode(packet.data);
-        final location = RegExp(
-          r'^location:\s*([^\s]+)',
-          multiLine: true,
-          caseSensitive: false,
-        ).firstMatch(reply)?.group(1);
-        if (location == null || !locations.add(location)) return;
-        final uri = Uri.tryParse(location);
-        if (!_http(uri)) return;
-        final device = await _probe(uri!);
-        if (_scan == scan && device != null && seen.add(device.dedupKey)) {
-          onDevice(device);
-        }
-      }, onError: (Object _) => unavailable());
-      void search() {
-        try {
-          for (final st in [
-            'device:MediaRenderer:1',
-            'service:AVTransport:1',
-          ]) {
-            final message =
-                'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
-                'MAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-upnp-org:$st\r\n\r\n';
-            if (socket.send(
-                  ascii.encode(message),
-                  InternetAddress('239.255.255.250'),
-                  1900,
-                ) ==
-                0) {
-              unavailable();
-              return;
-            }
-          }
-        } on SocketException {
-          unavailable();
-        }
-      }
-
-      _retry = Timer(const Duration(milliseconds: 850), search);
+    void startWindow() {
       _finish = Timer(const Duration(seconds: 6), () {
         stopDiscovery();
-        onHint(seen.isEmpty ? '未发现电视，可手动输入 IP 或描述地址' : '请选择电视');
+        onHint(
+          seen.isEmpty
+              ? '未发现投屏设备，请确认电视/投影已开启自带投屏（无需安装 CupO-X）且在同一 Wi-Fi，也可手动输入 IP'
+              : '请选择要投屏的电视或投影',
+        );
       });
-      search();
-    } on SocketException {
-      unavailable();
     }
+
+    Future<void> fallback() async {
+      if (unicast || _scan != scan) return;
+      unicast = true;
+      _retry?.cancel();
+      _finish?.cancel();
+      onHint('正在局域网扫描投屏设备…');
+      List<String> targets;
+      try {
+        targets = await (unicastTargetsProvider ?? detectLocalUnicastTargets)();
+      } on SocketException {
+        targets = const [];
+      }
+      if (_scan != scan) return;
+      if (targets.isEmpty) {
+        stopDiscovery();
+        onHint('未检测到局域网 Wi-Fi，请确认与电视/投影在同一 Wi-Fi，或手动输入 IP');
+        return;
+      }
+
+      var next = 0;
+      var secondRound = false;
+      Future<void> batch() async {
+        if (_scan != scan) return;
+        final socket = _socket ?? await _openSearchSocket(scan, onLocation);
+        if (socket == null) return bindFailed();
+        final end = next + 16;
+        while (next < targets.length && next < end) {
+          final ip = targets[next++];
+          _sendUnicast(
+            socket,
+            InternetAddress(ip),
+            secondRound ? _multicastHost : '$ip:$ssdpPort',
+          );
+        }
+        if (next < targets.length) {
+          _retry = Timer(const Duration(milliseconds: 25), batch);
+        } else if (!secondRound) {
+          secondRound = true;
+          next = 0;
+          _retry = Timer(const Duration(milliseconds: 250), batch);
+        }
+      }
+
+      startWindow();
+      _retry = Timer(Duration.zero, batch);
+    }
+
+    final socket = await _openSearchSocket(scan, onLocation, onError: fallback);
+    if (socket == null) return bindFailed();
+    final group = InternetAddress('239.255.255.250');
+    void search() {
+      for (final st in _unicastSearchTargets.take(2)) {
+        final data = ascii.encode(
+          buildMSearchPayload(hostHeader: _multicastHost, searchTarget: st),
+        );
+        try {
+          final sent =
+              multicastSender?.call(socket, data, group, ssdpPort) ??
+              socket.send(data, group, ssdpPort);
+          if (sent > 0) continue;
+        } on SocketException {
+          // Multicast may be restricted even when LAN unicast is available.
+        }
+        unawaited(fallback());
+        return;
+      }
+    }
+
+    _retry = Timer(const Duration(milliseconds: 850), search);
+    startWindow();
+    search();
   }
 
   Future<DlnaDevice?> probeManualTarget(String rawInput) async {
     stopDiscovery();
+    if (_disposed) return null;
     final input = rawInput.trim();
     final full = input.contains('://');
     final uri = Uri.tryParse(full ? input : 'http://$input');
     if (uri == null || !_http(uri)) return null;
-    if (full || uri.path.isNotEmpty) return _probe(uri);
-    if (InternetAddress.tryParse(uri.host)?.type != InternetAddressType.IPv4) {
-      return null;
+    final direct = full || uri.path.isNotEmpty;
+    final address = InternetAddress.tryParse(uri.host);
+    if (!direct && address?.type != InternetAddressType.IPv4) return null;
+
+    final result = _manualProbeCompleter = Completer<DlnaDevice?>();
+    final scan = _scan;
+    // Count the UDP window, each LOCATION download and each HTTP worker.
+    // A refused HTTP connection cannot end the UDP window or a slow download.
+    var pending = 0;
+    void done(DlnaDevice? device) {
+      if (result.isCompleted) return;
+      pending--;
+      if (device == null && pending != 0) return;
+      result.complete(device);
+      stopDiscovery();
     }
-    final ports = uri.hasPort || input.contains(':')
+
+    void track(Future<DlnaDevice?> probe) {
+      pending++;
+      probe.then(done);
+    }
+
+    if (direct) {
+      track(_probe(uri));
+      return result.future;
+    }
+
+    final explicitPort = uri.hasPort || input.contains(':');
+    Future<void> search() async {
+      final locations = <Uri>{};
+      final socket = await _openSearchSocket(scan, (location) {
+        if (locations.add(location)) track(_probe(location));
+      });
+      if (result.isCompleted) return;
+      if (socket == null) return done(null);
+      void send() {
+        _sendUnicast(socket, address!, '${uri.host}:$ssdpPort');
+        _sendUnicast(socket, address, _multicastHost);
+      }
+
+      _retry = Timer(const Duration(milliseconds: 800), send);
+      _finish = Timer(const Duration(milliseconds: 2500), () {
+        _closeSearchSocket();
+        done(null);
+      });
+      send();
+    }
+
+    if (!explicitPort) {
+      pending++;
+      unawaited(search());
+    }
+
+    final ports = explicitPort
         ? [uri.port]
-        : [49152, 49153, 49154, 49200, 38400, 1400, 8200, 9197];
+        : const [
+            49152,
+            49153,
+            49154,
+            49595,
+            56789,
+            49200,
+            38400,
+            9958,
+            8200,
+            9197,
+            1400,
+          ];
     const paths = [
       '/description.xml',
       '/dmr/description.xml',
       '/upnp/renderdesc.xml',
       '/dlna/RenderDescription.xml',
+      '/dlna/device.xml',
       '/MediaRenderer/desc.xml',
       '/rootDesc.xml',
     ];
-    final result = Completer<DlnaDevice?>();
-    var remaining = paths.length * ports.length;
-    final scan = _scan;
-    for (final port in ports) {
-      for (final path in paths) {
-        _probe(
-          uri.replace(port: port, path: path),
+    final urls = paths
+        .expand(
+          (path) => ports.map((port) => uri.replace(port: port, path: path)),
+        )
+        .iterator;
+    Future<DlnaDevice?> worker() async {
+      while (!result.isCompleted && urls.moveNext()) {
+        final device = await _probe(
+          urls.current,
           timeout: const Duration(milliseconds: 1500),
-        ).then((device) {
-          remaining--;
-          if (result.isCompleted) return;
-          if (scan != _scan || device != null || remaining == 0) {
-            result.complete(scan == _scan ? device : null);
-            if (scan == _scan) stopDiscovery();
-          }
-        });
+        );
+        if (device != null) return device;
       }
+      return null;
+    }
+
+    for (var i = 0; i < 16 && i < ports.length * paths.length; i++) {
+      track(worker());
     }
     return result.future;
   }
 
-  void stopDiscovery() {
-    _scan++;
+  void _closeSearchSocket() {
     _retry?.cancel();
     _finish?.cancel();
+    _retry = _finish = null;
     _socket?.close();
     _socket = null;
-    for (final client in _probes) {
+  }
+
+  void stopDiscovery() {
+    _scan++;
+    _closeSearchSocket();
+    for (final client in _probes.toList()) {
       client.close(force: true);
     }
+    _probes.clear();
+    final result = _manualProbeCompleter;
+    _manualProbeCompleter = null;
+    if (result != null && !result.isCompleted) result.complete(null);
   }
 
   void dispose() {
     _disposed = true;
     stopDiscovery();
-    for (final client in _controls) {
+    for (final client in _controls.toList()) {
       client.close(force: true);
     }
+    _controls.clear();
   }
 
   static String xmlEscape(String input) => input

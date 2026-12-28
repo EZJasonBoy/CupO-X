@@ -32,7 +32,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CupO-X 需要访问本地网络以连接局域网媒体服务器和直播源，并在设备间同步观看历史与续播进度。</string>
+	<string>CupO-X 需要访问本地网络以发现并连接同一 Wi-Fi 下的电视/投影仪进行 DLNA 投屏，以及连接局域网媒体服务器和直播源。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

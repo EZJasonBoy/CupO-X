@@ -31,7 +31,316 @@ Future<HttpServer> _server() async {
   return server;
 }
 
+Future<RawDatagramSocket> _udp() async {
+  final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(socket.close);
+  return socket;
+}
+
+Future<({int port, String location, List<String> packets})> _renderer({
+  bool waitForRetry = false,
+}) async {
+  const commonPorts = {
+    49152,
+    49153,
+    49154,
+    49595,
+    56789,
+    49200,
+    38400,
+    9958,
+    8200,
+    9197,
+    1400,
+  };
+  var tv = await _server();
+  while (commonPorts.contains(tv.port)) {
+    tv = await _server();
+  }
+  const path = '/dev/fake-uuid/desc.xml';
+  final location = 'http://127.0.0.1:${tv.port}$path';
+  var downloads = 0;
+  tv.listen((request) async {
+    final response = request.response;
+    if (request.uri.path == path) {
+      downloads++;
+      // Keep this download alive beyond the 2.5 s UDP receive window.
+      if (waitForRetry) {
+        await Future<void>.delayed(const Duration(milliseconds: 1850));
+      }
+      response.headers.contentType = ContentType(
+        'text',
+        'xml',
+        charset: 'utf-8',
+      );
+      response.write(_description());
+    } else {
+      response.statusCode = 404;
+    }
+    await response.close();
+  });
+  addTearDown(() => expect(downloads, 1));
+
+  final udp = await _udp();
+  final packets = <String>[];
+  var rounds = 0;
+  udp.listen((event) {
+    if (event != RawSocketEvent.read) return;
+    final packet = udp.receive()!;
+    final message = ascii.decode(packet.data);
+    packets.add(message);
+    if (!message.contains('HOST: 239.255.255.250:1900\r\n') ||
+        !message.contains('ST: ssdp:all\r\n')) {
+      return;
+    }
+    rounds++;
+    if (waitForRetry && rounds == 1) return;
+    final reply = ascii.encode(
+      'HTTP/1.1 200 OK\r\nLoCaTiOn: $location\r\n\r\n',
+    );
+    udp.send(reply, packet.address, packet.port);
+    udp.send(reply, packet.address, packet.port);
+  });
+  return (port: udp.port, location: location, packets: packets);
+}
+
+class _PickerService extends DlnaCastService {
+  final result = Completer<DlnaDevice?>();
+  String? target;
+  bool disposed = false;
+
+  @override
+  Future<void> discover({
+    required void Function(DlnaDevice) onDevice,
+    required void Function(String) onHint,
+  }) async {}
+
+  @override
+  Future<DlnaDevice?> probeManualTarget(String rawInput) {
+    target = rawInput;
+    return result.future;
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+    super.dispose();
+  }
+}
+
 void main() {
+  test(
+    'unicast scans only a physical private /24 and skips local addresses',
+    () {
+      final excluded = [
+        for (final name in [
+          'utun4',
+          'tun0',
+          'TAP1',
+          'docker0',
+          'vmnet2',
+          'bridge0',
+          'awdl0',
+          'llw0',
+          'pdp_ip0',
+          'lo0',
+        ])
+          (interfaceName: name, address: '192.168.9.1'),
+        for (final ip in [
+          '127.0.0.1',
+          '0.1.2.3',
+          '169.254.2.4',
+          '198.18.1.2',
+          '198.19.1.2',
+          '100.64.0.1',
+          '::1',
+          'invalid',
+        ])
+          (interfaceName: 'en0', address: ip),
+      ];
+      final build = DlnaCastService.buildLanUnicastTargets;
+      expect(build(excluded), isEmpty);
+      final targets = build([
+        ...excluded,
+        (interfaceName: 'eth0', address: '172.16.1.8'),
+        (interfaceName: 'wlan0', address: '10.1.1.5'),
+        (interfaceName: 'en1', address: '192.168.8.4'),
+        (interfaceName: 'en0', address: '192.168.1.30'),
+      ]);
+      expect(targets, hasLength(253));
+      expect(targets.first, '192.168.1.1');
+      expect(targets.last, '192.168.1.254');
+      expect(targets, isNot(contains('192.168.1.30')));
+    },
+  );
+
+  test('successful multicast keeps both renderer searches and retry', () async {
+    final packets = <String>[];
+    final retried = Completer<void>();
+    final service = DlnaCastService(
+      multicastSender: (socket, data, address, port) {
+        expect(address.address, '239.255.255.250');
+        expect(port, 1900);
+        packets.add(ascii.decode(data));
+        if (packets.length == 4) retried.complete();
+        return data.length;
+      },
+      unicastTargetsProvider: () async => fail('unexpected unicast'),
+    );
+    addTearDown(service.dispose);
+    await service.discover(onDevice: (_) {}, onHint: fail);
+    await retried.future.timeout(const Duration(seconds: 3));
+    expect(
+      packets[0],
+      contains('ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n'),
+    );
+    expect(
+      packets[1],
+      contains('ST: urn:schemas-upnp-org:service:AVTransport:1\r\n'),
+    );
+    expect(packets.skip(2), packets.take(2));
+  });
+
+  test(
+    'multicast failure discovers a loopback renderer by unicast',
+    () => HttpOverrides.runWithHttpOverrides(() async {
+      final tv = await _renderer();
+      final service = DlnaCastService(
+        ssdpPort: tv.port,
+        multicastSender: (_, _, _, _) => throw const SocketException('denied'),
+        unicastTargetsProvider: () async => ['127.0.0.1'],
+      );
+      addTearDown(service.dispose);
+      final hints = <String>[];
+      final found = Completer<DlnaDevice>();
+      await service.discover(onDevice: found.complete, onHint: hints.add);
+      final device = await found.future.timeout(const Duration(seconds: 4));
+      expect(device.locationUrl, tv.location);
+      expect(device.friendlyName, '客厅 & TV');
+      expect(hints, ['正在局域网扫描投屏设备…']);
+      expect(hints.join(), isNot(contains('无法使用局域网组播')));
+      expect(tv.packets, hasLength(6));
+      expect(
+        tv.packets.first,
+        'M-SEARCH * HTTP/1.1\r\nHOST: 127.0.0.1:${tv.port}\r\n'
+        'MAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n',
+      );
+    }, _Loopback()),
+  );
+
+  test(
+    'manual IP retries both HOST formats and finishes a late LOCATION download',
+    () => HttpOverrides.runWithHttpOverrides(() async {
+      final tv = await _renderer(waitForRetry: true);
+      final service = DlnaCastService(ssdpPort: tv.port);
+      addTearDown(service.dispose);
+      final device = await service.probeManualTarget('127.0.0.1');
+      expect(device?.locationUrl, tv.location);
+      expect(
+        device?.avTransportControlUrl,
+        tv.location.replaceFirst('desc.xml', 'transport'),
+      );
+      expect(tv.packets, hasLength(12));
+      for (final host in ['127.0.0.1:${tv.port}', '239.255.255.250:1900']) {
+        final messages = tv.packets.where((p) => p.contains('HOST: $host\r\n'));
+        expect(messages, hasLength(6));
+        for (final st in [
+          'device:MediaRenderer:1',
+          'service:AVTransport:1',
+          'ssdp:all',
+        ]) {
+          expect(
+            messages.where((p) => p.contains('$st\r\n\r\n')),
+            hasLength(2),
+          );
+        }
+      }
+      expect(service.hasActiveDiscoverySocket, isFalse);
+      expect(service.activeProbeCount, 0);
+    }, _Loopback()),
+  );
+
+  for (final manual in [false, true]) {
+    test(
+      'cancel silent unicast ${manual ? 'manual IP' : 'discovery'}',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        final udp = await _udp();
+        final received = Completer<void>();
+        udp.listen((event) {
+          if (event != RawSocketEvent.read) return;
+          if (udp.receive() != null && !received.isCompleted) {
+            received.complete();
+          }
+        });
+        final service = DlnaCastService(
+          ssdpPort: udp.port,
+          multicastSender: (_, _, _, _) => 0,
+          unicastTargetsProvider: () async => ['127.0.0.1'],
+        );
+        addTearDown(service.dispose);
+        Future<DlnaDevice?>? result;
+        if (manual) {
+          result = service.probeManualTarget('127.0.0.1');
+        } else {
+          await service.discover(
+            onDevice: (_) => fail('unexpected device'),
+            onHint: (_) {},
+          );
+        }
+        await received.future.timeout(const Duration(seconds: 2));
+        expect(service.hasActiveDiscoverySocket, isTrue);
+        if (manual) {
+          service.dispose();
+          expect(
+            await result!.timeout(const Duration(milliseconds: 300)),
+            isNull,
+          );
+        } else {
+          service.stopDiscovery();
+        }
+        expect(service.hasActiveDiscoverySocket, isFalse);
+        expect(service.activeProbeCount, 0);
+      }, _Loopback()),
+    );
+  }
+
+  testWidgets('picker shows empty input, connection progress and failure', (
+    t,
+  ) async {
+    final service = _PickerService();
+    addTearDown(service.dispose);
+    await t.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(body: DlnaDevicePickerSheet(service: service)),
+      ),
+    );
+    expect(find.text('投屏到电视 / 投影'), findsOneWidget);
+    expect(find.textContaining('电视/投影无需安装 CupO-X'), findsOneWidget);
+    await t.tap(find.text('连接'));
+    await t.pump();
+    expect(find.text('请输入电视/投影的局域网 IP 或描述地址'), findsOneWidget);
+    expect(service.target, isNull);
+    await t.enterText(find.byType(TextField), ' 192.168.1.88 ');
+    await t.tap(find.text('连接'));
+    await t.pump();
+    expect(service.target, '192.168.1.88');
+    expect(find.text('正在连接 192.168.1.88…'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.text('连接中…'), findsOneWidget);
+    expect(t.widget<FilledButton>(find.byType(FilledButton)).onPressed, isNull);
+    service.result.complete(null);
+    await t.pumpAndSettle();
+    final failure = find.text(
+      '未发现该 IP 的 DLNA 投屏服务，请确认电视/投影已开启自带投屏（无需安装 CupO-X）且与手机在同一 Wi-Fi',
+    );
+    expect(t.widget<Text>(failure).style?.color, CupoColors.gold);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.text('连接'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+    expect(service.disposed, isFalse);
+  });
+
   test(
     'device description resolves nested services and optional volume',
     () async {
@@ -202,7 +511,9 @@ void main() {
         'http://127.0.0.1:${tv.port}/description.xml',
       );
       await started.future;
+      expect(service.activeProbeCount, 1);
       service.stopDiscovery();
+      expect(service.activeProbeCount, 0);
       expect(await probe.timeout(const Duration(seconds: 1)), isNull);
     }, _Loopback()),
   );

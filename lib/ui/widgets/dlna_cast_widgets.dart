@@ -6,18 +6,21 @@ import '../../core/cast/dlna_cast_service.dart';
 import '../theme/cupo_theme.dart';
 
 class DlnaDevicePickerSheet extends StatefulWidget {
-  const DlnaDevicePickerSheet({super.key});
+  const DlnaDevicePickerSheet({super.key, this.service});
+
+  final DlnaCastService? service;
 
   @override
   State<DlnaDevicePickerSheet> createState() => _DlnaDevicePickerSheetState();
 }
 
 class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
-  final _service = DlnaCastService();
+  late final _service = widget.service ?? DlnaCastService();
   final _address = TextEditingController();
   final _devices = <DlnaDevice>[];
   String _hint = '';
   bool _connecting = false;
+  bool _hintIsError = false;
 
   @override
   void initState() {
@@ -27,38 +30,53 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
 
   void _scan() {
     setState(() {
-      _hint = '正在搜索同一局域网内的电视…';
+      _hintIsError = false;
+      _hint = '正在搜索同一局域网内的电视/投影…';
       _devices.clear();
     });
     unawaited(
       _service.discover(
-        onDevice: (device) => setState(() => _devices.add(device)),
-        onHint: (message) => setState(() => _hint = message),
+        onDevice: (device) {
+          if (!mounted) return;
+          setState(() => _devices.add(device));
+        },
+        onHint: (message) {
+          if (!mounted || _hintIsError || _connecting) return;
+          setState(() => _hint = message);
+        },
       ),
     );
   }
 
   Future<void> _connect() async {
-    if (_connecting || _address.text.trim().isEmpty) return;
+    if (_connecting) return;
+    final target = _address.text.trim();
     setState(() {
-      _connecting = true;
-      _hint = '正在连接电视…';
+      _connecting = target.isNotEmpty;
+      _hintIsError = target.isEmpty;
+      _hint = _connecting ? '正在连接 $target…' : '请输入电视/投影的局域网 IP 或描述地址';
     });
-    final device = await _service.probeManualTarget(_address.text);
+    if (target.isEmpty) return;
+    final device = await _service.probeManualTarget(target);
     if (!mounted) return;
     if (device != null) {
       Navigator.of(context).pop(device);
     } else {
       setState(() {
         _connecting = false;
-        _hint = '未找到可投屏的设备，请检查地址并开启电视 DLNA';
+        _hintIsError = true;
+        _hint = '未发现该 IP 的 DLNA 投屏服务，请确认电视/投影已开启自带投屏（无需安装 CupO-X）且与手机在同一 Wi-Fi';
       });
     }
   }
 
   @override
   void dispose() {
-    _service.dispose();
+    if (widget.service == null) {
+      _service.dispose();
+    } else {
+      _service.stopDiscovery();
+    }
     _address.dispose();
     super.dispose();
   }
@@ -80,7 +98,7 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
                 const SizedBox(width: 12),
                 const Expanded(
                   child: Text(
-                    '投屏到电视',
+                    '投屏到电视 / 投影',
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                   ),
                 ),
@@ -91,12 +109,27 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
                 ),
               ],
             ),
-            Text(
-              _hint,
-              style: const TextStyle(
-                color: CupoColors.textSecondary,
-                fontSize: 13,
-              ),
+            Row(
+              children: [
+                if (_connecting) ...[
+                  const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: Text(
+                    _hint,
+                    style: TextStyle(
+                      color: _hintIsError
+                          ? CupoColors.gold
+                          : CupoColors.textSecondary,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              ],
             ),
             for (final device in _devices)
               ListTile(
@@ -123,20 +156,20 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
                     autocorrect: false,
                     onSubmitted: (_) => _connect(),
                     decoration: const InputDecoration(
-                      hintText: '手动输入电视 IP / 描述地址',
+                      hintText: '手动输入电视/投影 IP 或描述地址',
                     ),
                   ),
                 ),
                 const SizedBox(width: 10),
                 FilledButton(
                   onPressed: _connecting ? null : _connect,
-                  child: const Text('连接'),
+                  child: Text(_connecting ? '连接中…' : '连接'),
                 ),
               ],
             ),
             const SizedBox(height: 16),
             const Text(
-              '酒店 Wi-Fi 若开启 AP 隔离，可开手机热点给电视连接',
+              '电视/投影无需安装 CupO-X，开启自带 DLNA/无线投屏并与手机连同一 Wi-Fi 即可；酒店 Wi-Fi 若开启 AP 隔离，可开手机热点连接',
               style: TextStyle(color: CupoColors.textSecondary, fontSize: 12),
             ),
           ],
