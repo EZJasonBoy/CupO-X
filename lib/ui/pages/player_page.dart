@@ -10,6 +10,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../core/cast/dlna_cast_service.dart';
+import '../../core/cast/ios_native_cast_bridge.dart';
 import '../../core/cloud/local_stream_proxy.dart';
 import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/live_models.dart';
@@ -187,6 +188,9 @@ class _PlayerPageState extends State<PlayerPage> {
   int? _heldSeekMs;
   final _deviceControls = const PlayerDeviceControls();
   final _dlna = DlnaCastService();
+  final _iosCastBridge = IosNativeCastBridge.instance;
+  StreamSubscription<AirPlayState>? _airPlayStates;
+  bool get _isAirPlayCast => _airPlayStates != null && _castDevice != null;
   DlnaDevice? _castDevice;
   CastDeliveryMode _castMode = CastDeliveryMode.direct;
   Timer? _castPoll;
@@ -2159,7 +2163,12 @@ class _PlayerPageState extends State<PlayerPage> {
     _isDisposing = true;
     _castPoll?.cancel();
     _dlna.dispose();
-    if (_castDevice != null && _castMode.requiresForeground) {
+    if (_iosCastBridge.available) {
+      unawaited(_iosCastBridge.stopBonjourDiscovery());
+    }
+    final pendingAirPlay = _airPlayStates != null && _castDevice == null;
+    if (_airPlayStates != null) unawaited(_stopAirPlay());
+    if (pendingAirPlay || _castBusy || (_castDevice != null && _castMode.requiresForeground)) {
       unawaited(_castProxy.stopLanRelay());
       unawaited(_deviceControls.setKeepScreenOn(false));
     }
@@ -2301,27 +2310,33 @@ class _PlayerPageState extends State<PlayerPage> {
       widget.sourceManager.panResolver.streamProxy;
 
   Future<void> _pickCastDevice() async {
-    if (_isResolving || _isModalSheetOpen || _castDevice != null) return;
+    if (_isResolving || _isModalSheetOpen || _castDevice != null || _castBusy) return;
+    var airPlay = false;
     _isModalSheetOpen = true;
+    if (_airPlayStates != null) {
+      await _finishAirPlay();
+      if (!mounted) return;
+    }
     _osdTimer?.cancel();
     final device = await showModalBottomSheet<DlnaDevice>(
       context: context,
       backgroundColor: CupoColors.surface,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => const DlnaDevicePickerSheet(),
+      builder: (ctx) => DlnaDevicePickerSheet(
+        iosCastBridge: _iosCastBridge,
+        onAirPlayTap: () {
+          airPlay = true;
+          Navigator.of(ctx).pop();
+        },
+      ),
     );
     _isModalSheetOpen = false;
     if (!mounted) return;
-    if (device == null || _isResolving) {
+    if ((!airPlay && device == null) || _isResolving) {
       _wakeOsd();
       return;
     }
-    _cancelNextEpisodeCountdown();
-    _liveConnectWatchdog?.cancel();
-    _nativeEdrTimeoutTimer?.cancel();
-    _statsTimer?.cancel();
-    _keyboardFocusNode.requestFocus();
     final channel = _currentLiveChannel;
     if (channel != null && channel.urls.isNotEmpty) {
       final line = _liveLineIndex.clamp(0, channel.urls.length - 1);
@@ -2345,7 +2360,177 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Future<void> _castStream(DlnaDevice device, StreamVariant variant) async {
+  Future<void> _pauseLocalForCast() async {
+    _cancelNextEpisodeCountdown();
+    _liveConnectWatchdog?.cancel();
+    _nativeEdrTimeoutTimer?.cancel();
+    _statsTimer?.cancel();
+    _keyboardFocusNode.requestFocus();
+    if (_isNativeEdrActive) {
+      await _nativeEdrChannel.invokeMethod<void>('pause');
+    } else {
+      await _player?.pause();
+    }
+  }
+
+  Future<String> _castUrl(StreamVariant variant, CastDeliveryMode mode, {
+    required int seq,
+    String? target,
+    bool reuseStream = true,
+  }) async {
+    if (!mode.requiresForeground) {
+      await _castProxy.stopLanRelay();
+      return variant.url;
+    }
+    final host = await DlnaCastService.detectLocalLanIpv4ForTarget(target);
+    if (!mounted || seq != _loadSeq || host == '127.0.0.1') {
+      throw const FormatException('没有可用的局域网地址');
+    }
+    var fileName = _currentEpisode?.panFileName;
+    if (target == null) {
+      // An opaque transcoded URL must not inherit the original MKV suffix.
+      if (variant.isTranscoded) {
+        fileName = 'video.mp4';
+      } else if (AirPlayVariantSelector.isMkvStream('', fileName: fileName)) {
+        fileName = null;
+      }
+    }
+    final relay = await _castProxy.startLanRelay(
+      lanHost: host,
+      existingStreamToken: reuseStream ? _activeProxyToken : null,
+      upstreamUrl: variant.url,
+      headers: variant.headers,
+      fileName: fileName,
+      mirrorUrls: variant.mirrorUrls,
+      isVip: variant.isVip,
+    );
+    return relay.url.toString();
+  }
+
+  Future<void> _stopAirPlay() async {
+    final sub = _airPlayStates;
+    _airPlayStates = null;
+    unawaited(sub?.cancel());
+    await _iosCastBridge.airPlayStop();
+  }
+
+  Future<void> _finishAirPlay([String? message]) async {
+    if (_castDevice != null) {
+      await _endCast(resumeLocal: true);
+    } else {
+      await _stopAirPlay();
+      await _castProxy.stopLanRelay();
+      if (!mounted) return;
+      setState(() => _castBusy = false);
+      _wakeOsd();
+    }
+    if (mounted && message != null) _showHudHint(message);
+  }
+
+  Future<void> _startAirPlay(StreamVariant current) async {
+    final first = _castDevice == null;
+    final choice = AirPlayVariantSelector.selectForAirPlay(
+      widget.isLiveMode ? [current] : _variants,
+      selectedIndex: widget.isLiveMode ? 0 : _selectedVariantIndex,
+      fileName: widget.isLiveMode ? null : _currentEpisode?.panFileName,
+    );
+    if (choice.unsupportedMkv) {
+      if (first) {
+        _wakeOsd();
+        _showHudHint(choice.hint!);
+      } else {
+        await _finishAirPlay(choice.hint);
+      }
+      return;
+    }
+    final variant = choice.switched ? choice.variant! : current;
+    final mode = DlnaCastService.classifyDeliveryMode(
+      streamUrl: variant.url,
+      headers: variant.headers,
+      useLocalProxy: variant.useLocalProxy,
+    );
+    final seq = _loadSeq;
+    final resume = _pendingSeekMs > 0
+        ? Duration(milliseconds: _pendingSeekMs)
+        : _position;
+    setState(() => _castBusy = true);
+    unawaited(_airPlayStates?.cancel());
+    var activated = false;
+    Future<void> onState(AirPlayState state) async {
+      if (!mounted) return;
+      if (seq != _loadSeq) {
+        if (_castDevice == null) await _finishAirPlay();
+        return;
+      }
+      if (state.failed || state.cancelled || (activated && !state.active)) {
+        await _finishAirPlay(state.failed ? 'AirPlay 播放失败，请更换清晰度或使用 DLNA' : null);
+        return;
+      }
+      if (!state.active) return;
+      final starting = !activated;
+      activated = true;
+      setState(() {
+        if (_castDevice?.friendlyName != state.routeName) {
+          _castDevice = DlnaDevice(
+            friendlyName: state.routeName,
+            host: '',
+            port: 0,
+            locationUrl: '',
+            avTransportControlUrl: '',
+          );
+        }
+        if (starting) {
+          if (choice.switched) {
+            _selectedVariantIndex = choice.index;
+            _qualityLabel = variant.label;
+            _localMediaChanged = true;
+          }
+          _castMessage = choice.switched ? 'AirPlay 已自动切换至 ${variant.label}' : '';
+          _castMode = mode;
+          _showOsd = false;
+          _isResolving = false;
+          _pendingSeekMs = 0;
+          _castBusy = false;
+        }
+        _castPlaying = state.playing;
+        _position = state.position;
+        if (state.duration > Duration.zero) _duration = state.duration;
+      });
+      if (!starting) return;
+      try {
+        if (first) await _pauseLocalForCast();
+      } on Exception {
+        if (mounted && seq == _loadSeq) await _finishAirPlay('无法暂停本机播放');
+        return;
+      }
+      if (mounted && _isAirPlayCast && seq == _loadSeq) {
+        await _deviceControls.setKeepScreenOn(mode.requiresForeground);
+      }
+    }
+
+    try {
+      final url = await _castUrl(variant, mode, seq: seq, reuseStream: !choice.switched);
+      if (!mounted) return;
+      if (seq != _loadSeq) {
+        if (first) await _finishAirPlay();
+        return;
+      }
+      _airPlayStates = _iosCastBridge.airPlayStates.listen(onState);
+      await _iosCastBridge.startAirPlay(
+        url: url,
+        headers: mode.requiresForeground ? const {} : variant.headers,
+        position: widget.isLiveMode ? Duration.zero : resume,
+      );
+      if (first && mounted && !activated) setState(() => _castBusy = false);
+    } on Exception {
+      if (mounted && (first || seq == _loadSeq)) {
+        await _finishAirPlay('AirPlay 连接失败，请检查局域网或更换清晰度');
+      }
+    }
+  }
+
+  Future<void> _castStream(DlnaDevice? device, StreamVariant variant) async {
+    if (device == null || _isAirPlayCast) return _startAirPlay(variant);
     final first = _castDevice == null;
     final seq = first ? ++_loadSeq : _loadSeq;
     final wasPlaying = _isPlaying;
@@ -2368,34 +2553,9 @@ class _PlayerPageState extends State<PlayerPage> {
     });
     bool current() => mounted && seq == _loadSeq && _castDevice == device;
     try {
-      if (first) {
-        if (_isNativeEdrActive) {
-          await _nativeEdrChannel.invokeMethod<void>('pause');
-        } else {
-          await _player?.pause();
-        }
-      }
+      if (first) await _pauseLocalForCast();
       if (!current()) return;
-      var url = variant.url;
-      if (mode.requiresForeground) {
-        final host = await DlnaCastService.detectLocalLanIpv4ForTarget(
-          device.host,
-        );
-        if (!current()) return;
-        if (host == '127.0.0.1') throw const FormatException('没有可用的局域网地址');
-        final relay = await _castProxy.startLanRelay(
-          lanHost: host,
-          existingStreamToken: _activeProxyToken,
-          upstreamUrl: url,
-          headers: variant.headers,
-          fileName: _currentEpisode?.panFileName,
-          mirrorUrls: variant.mirrorUrls,
-          isVip: variant.isVip,
-        );
-        url = relay.url.toString();
-      } else {
-        await _castProxy.stopLanRelay();
-      }
+      final url = await _castUrl(variant, mode, seq: seq, target: device.host);
       if (!current()) return;
       await _deviceControls.setKeepScreenOn(mode.requiresForeground);
       if (!current()) return;
@@ -2470,7 +2630,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _seekCast(Duration target) => _castCommand((device) async {
     final seq = _loadSeq;
-    await _dlna.seek(device, target);
+    if (_isAirPlayCast) {
+      await _iosCastBridge.airPlaySeek(target);
+    } else {
+      await _dlna.seek(device, target);
+    }
     if (mounted && seq == _loadSeq) setState(() => _position = target);
   });
 
@@ -2483,7 +2647,11 @@ class _PlayerPageState extends State<PlayerPage> {
     _castPoll?.cancel();
     ++_loadSeq;
     setState(() => _castBusy = true);
-    if (sendStop) await _castCommand(_dlna.stop);
+    if (_isAirPlayCast) {
+      await _stopAirPlay();
+    } else if (sendStop) {
+      await _castCommand(_dlna.stop);
+    }
     if (!mounted) return;
     await _castProxy.stopLanRelay();
     await _deviceControls.setKeepScreenOn(false);
@@ -2580,6 +2748,8 @@ class _PlayerPageState extends State<PlayerPage> {
               child: DlnaCastRemoteView(
                 device: device,
                 mode: _castMode,
+                isAirPlay: _isAirPlayCast,
+                onSwitchAirPlayRoute: () => _castCommand((_) => _iosCastBridge.airPlayShowPicker()),
                 title: _displayTitle,
                 quality: _qualityLabel,
                 isLive: widget.isLiveMode,
@@ -2594,6 +2764,10 @@ class _PlayerPageState extends State<PlayerPage> {
                 onSeek: _seekCast,
                 onToggle: () => _castCommand((d) async {
                   final play = !_castPlaying;
+                  if (_isAirPlayCast) {
+                    await (play ? _iosCastBridge.airPlayPlay() : _iosCastBridge.airPlayPause());
+                    return;
+                  }
                   await (play ? _dlna.play(d) : _dlna.pause(d));
                   if (mounted && d == _castDevice) {
                     setState(() => _castPlaying = play);
@@ -2612,7 +2786,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     ? _showQualityAndRouteSheet
                     : null,
                 onResumeLocal: () => _endCast(resumeLocal: true),
-                onStop: _endCast,
+                onStop: () => _endCast(resumeLocal: _isAirPlayCast),
               ),
             ),
           ),

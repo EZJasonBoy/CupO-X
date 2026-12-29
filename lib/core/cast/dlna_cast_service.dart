@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -79,9 +80,15 @@ class DlnaCastService {
     this.ssdpPort = 1900,
     this.unicastTargetsProvider,
     this.multicastSender,
+    this.multicastFallbackDelay = const Duration(milliseconds: 1200),
+    this.unicastResendDelay = const Duration(milliseconds: 3500),
+    this.discoveryTimeout = const Duration(seconds: 6),
+    this.unicastDiscoveryTimeout = const Duration(seconds: 8),
   });
 
   final int ssdpPort;
+  final Duration multicastFallbackDelay, unicastResendDelay;
+  final Duration discoveryTimeout, unicastDiscoveryTimeout;
   final Future<List<String>> Function()? unicastTargetsProvider;
   final int Function(RawDatagramSocket, List<int>, InternetAddress, int)?
   multicastSender;
@@ -168,6 +175,7 @@ class DlnaCastService {
         'utun',
         'tun',
         'tap',
+        'ppp',
         'docker',
         'vmnet',
         'bridge',
@@ -175,32 +183,28 @@ class DlnaCastService {
         'llw',
         'pdp_ip',
       ].any(name.startsWith);
+      if (virtual || name.startsWith('lo')) continue;
       var score = ip.startsWith('192.168.')
           ? 300
           : bytes[0] == 10
           ? 240
           : bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31
           ? 200
+          : bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127
+          ? 180
           : 100;
-      if (physicalLanOnly &&
-          (virtual || name.startsWith('lo') || score == 100)) {
-        continue;
-      }
-      if (virtual) {
-        score -= 220;
-      } else {
-        if (target != null &&
-            target.length == 4 &&
-            bytes[0] == target[0] &&
-            bytes[1] == target[1]) {
-          if (bytes[2] == target[2]) {
-            score += 500;
-          } else if (score > 100) {
-            score += 150;
-          }
+      if (physicalLanOnly && score == 100) continue;
+      if (target != null &&
+          target.length == 4 &&
+          bytes[0] == target[0] &&
+          bytes[1] == target[1]) {
+        if (bytes[2] == target[2]) {
+          score += 500;
+        } else if (score > 100) {
+          score += 150;
         }
-        if (const {'en0', 'wlan0', 'eth0'}.contains(name)) score += 20;
       }
+      if (const {'en0', 'wlan0', 'eth0'}.contains(name)) score += 20;
       if (score > bestScore) {
         bestScore = score;
         best = ip;
@@ -292,7 +296,9 @@ class DlnaCastService {
   Completer<DlnaDevice?>? _manualProbeCompleter;
   bool get hasActiveDiscoverySocket => _socket != null;
   int get activeProbeCount => _probes.length;
-  Timer? _retry, _finish;
+  Timer? _retry, _finish, _fallbackTimer, _resendTimer;
+  StreamSubscription<String>? _knownHosts;
+  void Function(String)? _probeHost;
   int _scan = 0;
   bool _disposed = false;
   final _probes = <HttpClient>{};
@@ -418,23 +424,95 @@ class DlnaCastService {
     }
   }
 
+  static Iterator<Uri> _descriptionUrls(Uri uri, {bool explicitPort = false}) {
+    final ports = explicitPort
+        ? [uri.port]
+        : const [
+            49152,
+            49153,
+            49154,
+            49595,
+            56789,
+            49200,
+            38400,
+            9958,
+            8200,
+            9197,
+            1400,
+          ];
+    const paths = [
+      '/description.xml',
+      '/dmr/description.xml',
+      '/upnp/renderdesc.xml',
+      '/dlna/RenderDescription.xml',
+      '/dlna/device.xml',
+      '/MediaRenderer/desc.xml',
+      '/rootDesc.xml',
+    ];
+    return paths
+        .expand(
+          (path) => ports.map((port) => uri.replace(port: port, path: path)),
+        )
+        .iterator;
+  }
+
+  static bool isValidKnownHost(String ip) {
+    final bytes = InternetAddress.tryParse(ip)?.rawAddress;
+    return bytes != null &&
+        bytes.length == 4 &&
+        bytes[0] != 0 &&
+        bytes[0] < 224 &&
+        !(bytes[0] == 169 && bytes[1] == 254) &&
+        !(bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19));
+  }
+
+  void probeKnownHosts(Iterable<String> hosts) {
+    for (final host in hosts) {
+      _probeHost?.call(host.trim());
+    }
+  }
+
   Future<void> discover({
     required void Function(DlnaDevice) onDevice,
     required void Function(String) onHint,
+    Stream<String>? knownHosts,
   }) async {
     stopDiscovery();
     if (_disposed) return;
     final scan = _scan;
     final locations = <Uri>{};
     final seen = <String>{};
+    final probedKnownHosts = <String>{};
+    final resolvedHosts = <String>{};
     var unicast = false;
+
+    void report(DlnaDevice? device) {
+      if (_scan != scan || device == null) return;
+      resolvedHosts.add(device.host);
+      if (seen.add(device.dedupKey)) onDevice(device);
+    }
 
     void onLocation(Uri uri) async {
       if (!locations.add(uri)) return;
-      final device = await _probe(uri);
-      if (_scan == scan && device != null && seen.add(device.dedupKey)) {
-        onDevice(device);
+      _fallbackTimer?.cancel();
+      report(await _probe(uri));
+    }
+
+    // Round-robin across Bonjour hosts, with one shared pool per scan.
+    final descriptions = Queue<Iterator<Uri>>();
+    var workers = 0;
+    Future<void> worker() async {
+      workers++;
+      while (_scan == scan && descriptions.isNotEmpty) {
+        final urls = descriptions.removeFirst();
+        if (!urls.moveNext() || resolvedHosts.contains(urls.current.host)) {
+          continue;
+        }
+        final url = urls.current;
+        descriptions.addLast(urls);
+        report(await _probe(url, timeout: const Duration(milliseconds: 1500)));
       }
+      workers--;
     }
 
     void bindFailed() {
@@ -443,8 +521,8 @@ class DlnaCastService {
       onHint('无法访问局域网，请在系统设置中允许本地网络权限，或手动输入电视/投影 IP');
     }
 
-    void startWindow() {
-      _finish = Timer(const Duration(seconds: 6), () {
+    void startWindow(Duration timeout) {
+      _finish = Timer(timeout, () {
         stopDiscovery();
         onHint(
           seen.isEmpty
@@ -454,11 +532,14 @@ class DlnaCastService {
       });
     }
 
+    late Future<RawDatagramSocket?> Function() searchSocket;
     Future<void> fallback() async {
       if (unicast || _scan != scan) return;
       unicast = true;
+      _fallbackTimer?.cancel();
       _retry?.cancel();
       _finish?.cancel();
+      startWindow(unicastDiscoveryTimeout);
       onHint('正在局域网扫描投屏设备…');
       List<String> targets;
       try {
@@ -468,41 +549,68 @@ class DlnaCastService {
       }
       if (_scan != scan) return;
       if (targets.isEmpty) {
-        stopDiscovery();
         onHint('未检测到局域网 Wi-Fi，请确认与电视/投影在同一 Wi-Fi，或手动输入 IP');
         return;
       }
 
       var next = 0;
-      var secondRound = false;
+      var round = 0;
       Future<void> batch() async {
         if (_scan != scan) return;
-        final socket = _socket ?? await _openSearchSocket(scan, onLocation);
+        final socket = await searchSocket();
+        if (_scan != scan) return;
         if (socket == null) return bindFailed();
         final end = next + 16;
         while (next < targets.length && next < end) {
           final ip = targets[next++];
-          _sendUnicast(
-            socket,
-            InternetAddress(ip),
-            secondRound ? _multicastHost : '$ip:$ssdpPort',
-          );
+          final address = InternetAddress(ip);
+          if (round != 1) _sendUnicast(socket, address, '$ip:$ssdpPort');
+          if (round != 0) _sendUnicast(socket, address, _multicastHost);
         }
         if (next < targets.length) {
           _retry = Timer(const Duration(milliseconds: 25), batch);
-        } else if (!secondRound) {
-          secondRound = true;
+        } else if (round == 0) {
+          round++;
           next = 0;
           _retry = Timer(const Duration(milliseconds: 250), batch);
+        } else if (round == 1 && seen.isEmpty) {
+          round++;
+          next = 0;
+          _resendTimer = Timer(unicastResendDelay, () {
+            if (seen.isEmpty) unawaited(batch());
+          });
         }
       }
 
-      startWindow();
       _retry = Timer(Duration.zero, batch);
     }
 
-    final socket = await _openSearchSocket(scan, onLocation, onError: fallback);
+    // Share even the in-flight bind with hosts arriving during startup.
+    Future<RawDatagramSocket?>? binding;
+    searchSocket = () => binding ??= _openSearchSocket(
+      scan,
+      onLocation,
+      onError: () {
+        binding = null;
+        unawaited(fallback());
+      },
+    );
+    _probeHost = (ip) async {
+      if (!isValidKnownHost(ip) || !probedKnownHosts.add(ip)) return;
+      descriptions.add(_descriptionUrls(Uri.http(ip, '/')));
+      while (workers < 16 && descriptions.isNotEmpty) {
+        unawaited(worker());
+      }
+      final socket = await searchSocket();
+      if (_scan != scan || socket == null) return;
+      final address = InternetAddress(ip);
+      _sendUnicast(socket, address, '$ip:$ssdpPort');
+      _sendUnicast(socket, address, _multicastHost);
+    };
+    _knownHosts = knownHosts?.listen((ip) => probeKnownHosts([ip]));
+    final socket = await searchSocket();
     if (socket == null) return bindFailed();
+    if (_scan != scan) return;
     final group = InternetAddress('239.255.255.250');
     void search() {
       for (final st in _unicastSearchTargets.take(2)) {
@@ -523,7 +631,12 @@ class DlnaCastService {
     }
 
     _retry = Timer(const Duration(milliseconds: 850), search);
-    startWindow();
+    startWindow(discoveryTimeout);
+    _fallbackTimer = Timer(multicastFallbackDelay, () {
+      if (_scan == scan && seen.isEmpty && locations.isEmpty) {
+        unawaited(fallback());
+      }
+    });
     search();
   }
 
@@ -587,35 +700,7 @@ class DlnaCastService {
       unawaited(search());
     }
 
-    final ports = explicitPort
-        ? [uri.port]
-        : const [
-            49152,
-            49153,
-            49154,
-            49595,
-            56789,
-            49200,
-            38400,
-            9958,
-            8200,
-            9197,
-            1400,
-          ];
-    const paths = [
-      '/description.xml',
-      '/dmr/description.xml',
-      '/upnp/renderdesc.xml',
-      '/dlna/RenderDescription.xml',
-      '/dlna/device.xml',
-      '/MediaRenderer/desc.xml',
-      '/rootDesc.xml',
-    ];
-    final urls = paths
-        .expand(
-          (path) => ports.map((port) => uri.replace(port: port, path: path)),
-        )
-        .iterator;
+    final urls = _descriptionUrls(uri, explicitPort: explicitPort);
     Future<DlnaDevice?> worker() async {
       while (!result.isCompleted && urls.moveNext()) {
         final device = await _probe(
@@ -627,7 +712,7 @@ class DlnaCastService {
       return null;
     }
 
-    for (var i = 0; i < 16 && i < ports.length * paths.length; i++) {
+    for (var i = 0; i < (explicitPort ? 7 : 16); i++) {
       track(worker());
     }
     return result.future;
@@ -636,7 +721,12 @@ class DlnaCastService {
   void _closeSearchSocket() {
     _retry?.cancel();
     _finish?.cancel();
-    _retry = _finish = null;
+    _fallbackTimer?.cancel();
+    _resendTimer?.cancel();
+    _retry = _finish = _fallbackTimer = _resendTimer = null;
+    _probeHost = null;
+    unawaited(_knownHosts?.cancel());
+    _knownHosts = null;
     _socket?.close();
     _socket = null;
   }

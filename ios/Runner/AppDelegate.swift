@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Flutter
 import JavaScriptCore
 import MediaPlayer
@@ -6,6 +7,7 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var castController: CupoIosCastController?
   private var nativeEdrController: CupoNativeEdrController?
   private var playerControlsController: CupoPlayerControlsController?
   private var jsRuntimeController: CupoJsRuntimeController?
@@ -20,6 +22,10 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CupoIosCastPlugin") {
+      castController = CupoIosCastController(messenger: registrar.messenger())
+    }
 
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CupoNativeEdrPlugin") {
       let controller = CupoNativeEdrController(messenger: registrar.messenger())
@@ -147,6 +153,7 @@ private final class CupoNativeEdrController: NSObject {
       binaryMessenger: messenger
     )
     super.init()
+    player.allowsExternalPlayback = false
     player.automaticallyWaitsToMinimizeStalling = true
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handleMethodCall(call, result: result)
@@ -698,7 +705,7 @@ private final class CupoJsRuntimeController: NSObject {
 
         let nativeReqBlock: @convention(block) (String, String, String) -> Void = { [weak self, weak ctx] reqId, url, optsJson in
           guard let self else { return }
-          DispatchQueue.main.async {
+          DispatchQueue.main.async { [self] in
             self.channel.invokeMethod("hostReq", arguments: [
               "url": url,
               "optionsJson": optsJson,
@@ -787,5 +794,252 @@ private final class CupoJsRuntimeController: NSObject {
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+}
+
+private final class CupoIosCastController: NSObject, NetServiceBrowserDelegate,
+  NetServiceDelegate, AVRoutePickerViewDelegate {
+  private let channel: FlutterMethodChannel
+  private var browsers: [NetServiceBrowser] = []
+  private var resolving: [NetService] = []
+  private var hosts = Set<String>()
+  private let player = AVPlayer()
+  private let videoLayer = AVPlayerLayer()
+  private var picker: AVRoutePickerView?
+  private var observations: [NSKeyValueObservation] = []
+  private var timeObserver: Any?
+  private var resumeMs: Int64 = 0
+  private var started = false
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "com.cupox.cast/ios_native", binaryMessenger: messenger)
+    super.init()
+    player.allowsExternalPlayback = true
+    player.usesExternalPlaybackWhileExternalScreenIsActive = true
+    player.automaticallyWaitsToMinimizeStalling = true
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    let ms = (args?["positionMs"] as? NSNumber)?.int64Value ?? 0
+    switch call.method {
+    case "startBonjourDiscovery":
+      stopBonjourDiscovery()
+      for type in ["_airplay._tcp.", "_lelink._tcp.", "_lebocast._tcp."] {
+        let browser = NetServiceBrowser()
+        browsers.append(browser)
+        browser.delegate = self
+        browser.searchForServices(ofType: type, inDomain: "local.")
+      }
+    case "stopBonjourDiscovery":
+      stopBonjourDiscovery()
+    case "startAirPlay":
+      guard let raw = args?["url"] as? String, let url = URL(string: raw) else {
+        return result(FlutterError(code: "INVALID_URL", message: "无效的视频地址", details: nil))
+      }
+      guard let window = keyWindow else {
+        return result(FlutterError(code: "NO_PICKER", message: "无法打开 AirPlay 面板", details: nil))
+      }
+      let replacing = player.isExternalPlaybackActive && player.currentItem != nil
+      teardownAirPlay(replacing: replacing)
+      do {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .moviePlayback)
+        try session.setActive(true)
+      } catch {
+        teardownAirPlay()
+        return result(FlutterError(code: "AUDIO_SESSION", message: "无法启用音频播放", details: nil))
+      }
+      if !replacing {
+        videoLayer.frame = .zero
+        videoLayer.isHidden = true
+        videoLayer.player = player
+        window.layer.addSublayer(videoLayer)
+      }
+      startAirPlay(url, headers: args?["headers"] as? [String: String] ?? [:], positionMs: ms)
+      if !replacing && !showPicker(in: window) {
+        teardownAirPlay()
+        return result(FlutterError(code: "NO_PICKER", message: "无法打开 AirPlay 面板", details: nil))
+      }
+    case "airPlayShowPicker":
+      guard let window = keyWindow, showPicker(in: window) else {
+        return result(FlutterError(code: "NO_PICKER", message: "无法打开 AirPlay 面板", details: nil))
+      }
+    case "airPlayPlay":
+      if player.isExternalPlaybackActive { player.play() }
+    case "airPlayPause":
+      player.pause()
+    case "airPlaySeek":
+      player.seek(to: CMTime(value: ms, timescale: 1000))
+    case "airPlayStop":
+      teardownAirPlay()
+    default:
+      return result(FlutterMethodNotImplemented)
+    }
+    result(nil)
+  }
+
+  func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+    resolving.append(service)
+    service.delegate = self
+    service.resolve(withTimeout: 3)
+  }
+
+  private func finish(_ service: NetService) {
+    service.delegate = nil
+    service.stop()
+    resolving.removeAll { $0 === service }
+  }
+
+  func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+    finish(sender)
+  }
+
+  func netServiceDidResolveAddress(_ sender: NetService) {
+    defer { finish(sender) }
+    for data in sender.addresses ?? [] where data.count >= MemoryLayout<sockaddr_in>.size {
+      let address = data.withUnsafeBytes { $0.loadUnaligned(as: sockaddr_in.self) }
+      guard address.sin_family == AF_INET else { continue }
+      let host = String(cString: inet_ntoa(address.sin_addr))
+      guard !["0.", "127.", "169.254.", "198.18.", "198.19."].contains(where: host.hasPrefix)
+      else { continue }
+      if hosts.insert(host).inserted {
+        channel.invokeMethod("onBonjourHost", arguments: [
+          "host": host, "name": sender.name, "type": sender.type
+        ])
+      }
+    }
+  }
+
+  private func stopBonjourDiscovery() {
+    for browser in browsers {
+      browser.delegate = nil
+      browser.stop()
+    }
+    browsers.removeAll()
+    for service in resolving {
+      service.delegate = nil
+      service.stop()
+    }
+    resolving.removeAll()
+    hosts.removeAll()
+  }
+
+  private var keyWindow: UIWindow? {
+    UIApplication.shared.connectedScenes
+      .compactMap({ $0 as? UIWindowScene })
+      .first(where: { $0.activationState == .foregroundActive })?
+      .windows.first(where: { $0.isKeyWindow })
+  }
+
+  private func showPicker(in window: UIWindow) -> Bool {
+    let view = picker ?? AVRoutePickerView(frame: .zero)
+    picker = view
+    view.delegate = self
+    view.prioritizesVideoDevices = true
+    view.alpha = 0
+    window.addSubview(view)
+    view.layoutIfNeeded()
+    guard let button = view.subviews.compactMap({ $0 as? UIButton }).first else { return false }
+    button.sendActions(for: .touchUpInside)
+    return true
+  }
+
+  private var route: AVAudioSessionPortDescription? {
+    AVAudioSession.sharedInstance().currentRoute.outputs.first { $0.portType == .airPlay }
+  }
+
+  func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+    guard picker === routePickerView, !started else { return }
+    allowRouteToSettle()
+  }
+
+  private func allowRouteToSettle() {
+    // An AirPlay audio output alone does not confirm a video handoff.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak item = player.currentItem] in
+      guard let self, let item, self.player.currentItem === item,
+            !self.started, !self.player.isExternalPlaybackActive else { return }
+      self.teardownAirPlay()
+      self.channel.invokeMethod("onAirPlayCancelled", arguments: nil)
+    }
+  }
+
+  private func startAirPlay(_ url: URL, headers: [String: String], positionMs: Int64) {
+    let options = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+    let item = AVPlayerItem(asset: AVURLAsset(url: url, options: options))
+    resumeMs = positionMs
+    player.isMuted = true
+    player.replaceCurrentItem(with: item)
+    let update = { [weak self, weak item] (becameReady: Bool) in
+      DispatchQueue.main.async {
+        guard let self, let item, self.player.currentItem === item else { return }
+        if becameReady && !self.started && !self.player.isExternalPlaybackActive {
+          // Start muted to initiate routing. Replacements have no picker dismissal.
+          self.player.play()
+          if self.picker == nil { self.allowRouteToSettle() }
+        }
+        self.publishState(item)
+      }
+    }
+    observations = [
+      player.observe(\.isExternalPlaybackActive) { _, _ in update(false) },
+      player.observe(\.timeControlStatus) { _, _ in update(false) },
+      item.observe(\.status, options: [.initial, .new]) { item, _ in
+        update(item.status == .readyToPlay)
+      },
+      item.observe(\.duration) { _, _ in update(false) }
+    ]
+    timeObserver = player.addPeriodicTimeObserver(
+      forInterval: CMTime(value: 1, timescale: 2), queue: .main
+    ) { [weak self, weak item] _ in
+      guard let self, let item, self.player.currentItem === item else { return }
+      self.publishState(item)
+    }
+  }
+
+  private func publishState(_ item: AVPlayerItem) {
+    // During replacement the route can still belong to the previous item.
+    let active = item.status == .readyToPlay && player.isExternalPlaybackActive
+    if active && !started {
+      started = true
+      if resumeMs > 0 { player.seek(to: CMTime(value: resumeMs, timescale: 1000)) }
+      player.play()
+    }
+    player.isMuted = !active
+    func milliseconds(_ time: CMTime) -> Int64 {
+      time.isNumeric ? max(0, CMTimeConvertScale(time, timescale: 1000, method: .default).value) : 0
+    }
+    channel.invokeMethod("onAirPlayState", arguments: [
+      "active": active, "playing": player.timeControlStatus == .playing,
+      "positionMs": started ? milliseconds(player.currentTime()) : resumeMs,
+      "durationMs": milliseconds(item.duration), "routeName": route?.portName ?? "AirPlay 电视",
+      "failed": item.status == .failed, "error": item.error?.localizedDescription ?? ""
+    ])
+  }
+
+  private func teardownAirPlay(replacing: Bool = false) {
+    observations.forEach { $0.invalidate() }
+    observations.removeAll()
+    if let observer = timeObserver { player.removeTimeObserver(observer) }
+    timeObserver = nil
+    player.pause()
+    // Swap items directly to preserve the selected external route across episodes.
+    if !replacing {
+      player.replaceCurrentItem(with: nil)
+      videoLayer.player = nil
+      videoLayer.removeFromSuperlayer()
+    }
+    started = false
+    picker?.delegate = nil
+    picker?.removeFromSuperview()
+    picker = nil
+  }
+
+  deinit {
+    stopBonjourDiscovery()
+    teardownAirPlay()
   }
 }

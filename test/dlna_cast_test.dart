@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cupo_x/core/cast/dlna_cast_service.dart';
+import 'package:cupo_x/core/cast/ios_native_cast_bridge.dart';
 import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
+import 'package:cupo_x/core/models/playback_models.dart';
+import 'package:flutter/services.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
 import 'package:cupo_x/ui/widgets/dlna_cast_widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +42,7 @@ Future<RawDatagramSocket> _udp() async {
 
 Future<({int port, String location, List<String> packets})> _renderer({
   bool waitForRetry = false,
+  bool dropFirstRound = false,
 }) async {
   const commonPorts = {
     49152,
@@ -57,7 +61,7 @@ Future<({int port, String location, List<String> packets})> _renderer({
   while (commonPorts.contains(tv.port)) {
     tv = await _server();
   }
-  const path = '/dev/fake-uuid/desc.xml';
+  final path = '/dev/${tv.port}/desc.xml';
   final location = 'http://127.0.0.1:${tv.port}$path';
   var downloads = 0;
   tv.listen((request) async {
@@ -94,7 +98,7 @@ Future<({int port, String location, List<String> packets})> _renderer({
       return;
     }
     rounds++;
-    if (waitForRetry && rounds == 1) return;
+    if ((waitForRetry || dropFirstRound) && rounds == 1) return;
     final reply = ascii.encode(
       'HTTP/1.1 200 OK\r\nLoCaTiOn: $location\r\n\r\n',
     );
@@ -113,6 +117,7 @@ class _PickerService extends DlnaCastService {
   Future<void> discover({
     required void Function(DlnaDevice) onDevice,
     required void Function(String) onHint,
+    Stream<String>? knownHosts,
   }) async {}
 
   @override
@@ -137,6 +142,7 @@ void main() {
           'utun4',
           'tun0',
           'TAP1',
+          'ppp0',
           'docker0',
           'vmnet2',
           'bridge0',
@@ -152,7 +158,7 @@ void main() {
           '169.254.2.4',
           '198.18.1.2',
           '198.19.1.2',
-          '100.64.0.1',
+          for (final second in [63, 128]) '100.$second.0.1',
           '::1',
           'invalid',
         ])
@@ -173,6 +179,226 @@ void main() {
       expect(targets, isNot(contains('192.168.1.30')));
     },
   );
+
+  test('hotel CGNAT addresses require a physical LAN interface', () {
+    final build = DlnaCastService.buildLanUnicastTargets;
+    final select = DlnaCastService.selectBestLanIpv4ForTarget;
+    const hotel = (interfaceName: 'en0', address: '100.64.12.34');
+    for (final name in ['utun0', 'ppp0', 'pdp_ip0', 'tun0', 'bridge0']) {
+      final virtual = [(interfaceName: name, address: hotel.address)];
+      expect(build(virtual), isEmpty);
+      expect(select(virtual), '127.0.0.1');
+    }
+    const candidates = [hotel, (interfaceName: 'utun4', address: '198.18.0.5')];
+    expect(select(candidates), hotel.address);
+    expect(build(candidates), [
+      for (var i = 1; i <= 254; i++)
+        if (i != 34) '100.64.12.$i',
+    ]);
+    expect(
+      build([(interfaceName: 'wlan0', address: '100.127.1.9')]),
+      hasLength(253),
+    );
+  });
+
+  test(
+    'silent multicast falls back and resends after dropped permission-window packets',
+    () => HttpOverrides.runWithHttpOverrides(() async {
+      final tv = await _renderer(dropFirstRound: true);
+      final service = DlnaCastService(
+        ssdpPort: tv.port,
+        multicastSender: (_, data, _, _) => data.length,
+        unicastTargetsProvider: () async => ['127.0.0.1'],
+        multicastFallbackDelay: const Duration(milliseconds: 50),
+        unicastResendDelay: const Duration(milliseconds: 60),
+      );
+      addTearDown(service.dispose);
+      final found = Completer<DlnaDevice>();
+      final hints = <String>[];
+      await service.discover(onDevice: found.complete, onHint: hints.add);
+      expect(hints, isEmpty);
+      expect(
+        (await found.future.timeout(const Duration(seconds: 3))).locationUrl,
+        tv.location,
+      );
+      expect(hints.single, '正在局域网扫描投屏设备…');
+      expect(tv.packets, hasLength(12));
+      service.stopDiscovery();
+      expect(service.hasActiveDiscoverySocket, isFalse);
+      expect(service.activeProbeCount, 0);
+    }, _Loopback()),
+  );
+
+  test(
+    'Bonjour hosts feed a running search once per IPv4, independent of /24',
+    () => HttpOverrides.runWithHttpOverrides(() async {
+      expect(DlnaCastService.isValidKnownHost('10.10.3.20'), isTrue);
+      for (final host in [
+        '0.0.0.0',
+        '198.18.0.2',
+        '198.19.1.1',
+        '169.254.1.2',
+        '::1',
+        'invalid',
+      ]) {
+        expect(DlnaCastService.isValidKnownHost(host), isFalse);
+      }
+      final tv = await _renderer();
+      final hosts = StreamController<String>.broadcast(sync: true);
+      addTearDown(hosts.close);
+      final service = DlnaCastService(
+        ssdpPort: tv.port,
+        multicastSender: (_, data, _, _) => data.length,
+        unicastTargetsProvider: () async => fail('unexpected subnet scan'),
+        multicastFallbackDelay: const Duration(milliseconds: 400),
+      );
+      addTearDown(service.dispose);
+      final found = Completer<DlnaDevice>();
+      final search = service.discover(
+        knownHosts: hosts.stream,
+        onDevice: found.complete,
+        onHint: fail,
+      );
+      hosts.add(' 127.0.0.1 ');
+      await search;
+      service.probeKnownHosts(['127.0.0.1', 'invalid']);
+      expect(
+        (await found.future.timeout(const Duration(seconds: 3))).locationUrl,
+        tv.location,
+      );
+      expect(tv.packets, hasLength(6));
+      expect(service.hasActiveDiscoverySocket, isTrue);
+      service.stopDiscovery();
+      expect(hosts.hasListener, isFalse);
+      service.probeKnownHosts(['127.0.0.1']);
+      expect(service.hasActiveDiscoverySocket, isFalse);
+      expect(service.activeProbeCount, 0);
+    }, _Loopback()),
+  );
+
+  test('AirPlay keeps compatible streams and prefers MP4 or HLS over MKV', () {
+    const mkv = StreamVariant(
+      label: '原画',
+      url: 'https://example.org/film.MKV?q=.mp4',
+    );
+    const mp4 = StreamVariant(
+      label: '高清',
+      url: 'https://example.org/film.mp4?q=.mkv',
+    );
+    const hls = StreamVariant(
+      label: '转码',
+      url: 'https://example.org/film.m3u8',
+      isTranscoded: true,
+    );
+    const opaque = StreamVariant(label: '原画', url: 'https://example.org/play');
+    final select = AirPlayVariantSelector.selectForAirPlay;
+    for (final video in [mp4, hls]) {
+      final kept = select([mkv, video], selectedIndex: 1);
+      expect(kept.variant, video);
+      expect(kept.switched, isFalse);
+      final switched = select(
+        [mkv, opaque, video],
+        selectedIndex: 0,
+        fileName: 'film.mkv',
+      );
+      expect(switched.index, 2);
+      expect(switched.switched, isTrue);
+      expect(switched.unsupportedMkv, isFalse);
+    }
+    for (final name in ['Movie #1.mkv', ' Movie ?2.MKV ']) {
+      expect(AirPlayVariantSelector.isMkvStream('', fileName: name), isTrue);
+      expect(
+        select([opaque], selectedIndex: 0, fileName: name).unsupportedMkv,
+        isTrue,
+      );
+      expect(select([opaque, mp4], selectedIndex: 0, fileName: name).index, 1);
+    }
+    final unsupported = select(
+      [mkv, opaque],
+      selectedIndex: 0,
+      fileName: 'film.MKV',
+    );
+    expect(unsupported.variant, isNull);
+    expect(unsupported.unsupportedMkv, isTrue);
+    expect(unsupported.hint, contains('DLNA'));
+    expect(
+      select(
+        [mkv, opaque.copyWith(isTranscoded: true)],
+        selectedIndex: 0,
+        fileName: 'film.mkv',
+      ).index,
+      1,
+    );
+  });
+
+  testWidgets('AirPlay picker and native bridge lifecycle', (t) async {
+    const channel = MethodChannel('test.cupox.cast');
+    final messenger = t.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    final bridge = IosNativeCastBridge(channel: channel);
+    addTearDown(() => channel.setMethodCallHandler(null));
+    final service = _PickerService();
+    addTearDown(service.dispose);
+    var taps = 0;
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DlnaDevicePickerSheet(
+            service: service,
+            iosCastBridge: bridge,
+            showAirPlayOption: true,
+            onAirPlayTap: () => taps++,
+          ),
+        ),
+      ),
+    );
+    expect(calls.single.method, 'startBonjourDiscovery');
+    final card = find.text('Apple AirPlay 投屏（推荐 · 酒店/投影直连）');
+    expect(card, findsOneWidget);
+    await t.tap(card);
+    expect(taps, 1);
+    final host = bridge.bonjourHosts.first;
+    final state = bridge.airPlayStates.first;
+    Future<void> emit(String method, Map<String, Object> args) =>
+        messenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(MethodCall(method, args)),
+          null,
+        );
+    await emit('onBonjourHost', {
+      'host': '10.10.3.20',
+      'name': '投影',
+      'type': '_airplay._tcp.',
+    });
+    expect((await host).host, '10.10.3.20');
+    await emit('onAirPlayState', {
+      'active': true,
+      'playing': true,
+      'positionMs': 12345,
+      'durationMs': 90000,
+      'routeName': '投影',
+    });
+    final playing = await state;
+    expect(playing.active && playing.playing, isTrue);
+    expect(playing.routeName, '投影');
+    expect(playing.position.inMilliseconds, 12345);
+    expect(playing.duration.inSeconds, 90);
+    await t.pumpWidget(const SizedBox.shrink());
+    expect(calls.last.method, 'stopBonjourDiscovery');
+    await bridge.startAirPlay(
+      url: 'https://example.org/video.mp4',
+      position: playing.position,
+    );
+    expect(calls.last.arguments['positionMs'], 12345);
+    await bridge.airPlaySeek(const Duration(seconds: 20));
+    expect(calls.last.arguments['positionMs'], 20000);
+    await bridge.airPlayStop();
+    expect(calls.last.method, 'airPlayStop');
+  });
 
   test('successful multicast keeps both renderer searches and retry', () async {
     final packets = <String>[];
@@ -710,54 +936,68 @@ void main() {
       _description(),
       Uri.parse('http://127.0.0.1/d.xml'),
     )!;
-    for (final mode in CastDeliveryMode.values) {
-      final relay = mode == CastDeliveryMode.lanRelay;
-      expect(mode.requiresForeground, relay);
-      await t.pumpWidget(
-        MaterialApp(
-          theme: CupoTheme.build(),
-          home: Scaffold(
-            body: DlnaCastRemoteView(
-              device: device,
-              mode: mode,
-              title: '电影',
-              quality: '1080P',
-              isLive: !relay,
-              playing: true,
-              position: Duration.zero,
-              duration: const Duration(minutes: 60),
-              onSeek: (_) {},
-              onVolume: (_) {},
-              onToggle: () {},
-              onEpisodes: () {},
-              onQuality: () {},
-              onResumeLocal: () {},
-              onStop: () {},
+    var switches = 0;
+    for (final airPlay in [false, true]) {
+      for (final mode in CastDeliveryMode.values) {
+        final relay = mode == CastDeliveryMode.lanRelay;
+        expect(mode.requiresForeground, relay);
+        await t.pumpWidget(
+          MaterialApp(
+            theme: CupoTheme.build(),
+            home: Scaffold(
+              body: DlnaCastRemoteView(
+                device: device,
+                mode: mode,
+                isAirPlay: airPlay,
+                onSwitchAirPlayRoute: () => switches++,
+                title: '电影',
+                quality: '1080P',
+                isLive: !relay,
+                playing: true,
+                position: Duration.zero,
+                duration: const Duration(minutes: 60),
+                onSeek: (_) {},
+                onVolume: (_) {},
+                onToggle: () {},
+                onEpisodes: () {},
+                onQuality: () {},
+                onResumeLocal: () {},
+                onStop: () {},
+              ),
             ),
           ),
-        ),
-      );
-      expect(
-        find.byKey(
-          Key(relay ? 'dlna_mode_banner_lan_relay' : 'dlna_mode_banner_direct'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.text(relay ? '局域网中转投屏中 · 请保持本页在前台' : '直连投屏中 · 可放心锁屏或退出'),
-        findsOneWidget,
-      );
-      expect(
-        find.text(
-          relay
-              ? '当前为网盘/防盗链片源，需由本机实时转发数据；锁屏、切后台或退出本页将中断电视播放。'
-              : '电视正在独立拉流播放，锁屏、切后台或退出本页不会中断观看。',
-        ),
-        findsOneWidget,
-      );
-      expect(find.byType(Slider), relay ? findsOneWidget : findsNothing);
-      expect(find.text(relay ? '选集' : '切台/换线'), findsOneWidget);
-      expect(find.text('电视音量'), findsOneWidget);
+        );
+        expect(
+          find.byKey(
+            Key(
+              relay ? 'dlna_mode_banner_lan_relay' : 'dlna_mode_banner_direct',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.text(
+            '${airPlay ? "AirPlay " : ""}${relay ? "局域网中转投屏中 · 请保持本页在前台" : "直连投屏中 · 可放心锁屏或退出"}',
+          ),
+          findsOneWidget,
+        );
+        if (!airPlay || relay) {
+          expect(
+            find.text(
+              relay
+                  ? '当前为网盘/防盗链片源，需由本机实时转发数据；锁屏、切后台或退出本页将中断电视播放。'
+                  : '电视正在独立拉流播放，锁屏、切后台或退出本页不会中断观看。',
+            ),
+            findsOneWidget,
+          );
+        }
+        expect(find.byType(Slider), relay ? findsOneWidget : findsNothing);
+        expect(find.text(relay ? '选集' : '切台/换线'), findsOneWidget);
+        expect(find.text('电视音量'), airPlay ? findsNothing : findsOneWidget);
+        expect(find.text('切换设备'), airPlay ? findsOneWidget : findsNothing);
+        if (airPlay) await t.tap(find.text('切换设备'));
+      }
+      expect(switches, airPlay ? 2 : 0);
     }
   });
 }

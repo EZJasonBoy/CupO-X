@@ -31,8 +31,21 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_lelink._tcp</string>
+		<string>_lebocast._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_http._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>CupO-X 需要访问本地网络以发现并连接同一 Wi-Fi 下的电视/投影仪进行 DLNA 投屏，以及连接局域网媒体服务器和直播源。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

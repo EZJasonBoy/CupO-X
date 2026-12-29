@@ -1,12 +1,26 @@
 import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/cast/dlna_cast_service.dart';
+import '../../core/cast/ios_native_cast_bridge.dart';
 import '../theme/cupo_theme.dart';
 
 class DlnaDevicePickerSheet extends StatefulWidget {
-  const DlnaDevicePickerSheet({super.key, this.service});
+  const DlnaDevicePickerSheet({
+    super.key,
+    this.service,
+    this.onAirPlayTap,
+    this.showAirPlayOption,
+    this.iosCastBridge,
+  });
+
+  final VoidCallback? onAirPlayTap;
+  final bool? showAirPlayOption;
+  final IosNativeCastBridge? iosCastBridge;
 
   final DlnaCastService? service;
 
@@ -16,6 +30,7 @@ class DlnaDevicePickerSheet extends StatefulWidget {
 
 class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
   late final _service = widget.service ?? DlnaCastService();
+  late final _bridge = widget.iosCastBridge ?? IosNativeCastBridge.instance;
   final _address = TextEditingController();
   final _devices = <DlnaDevice>[];
   String _hint = '';
@@ -36,6 +51,9 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
     });
     unawaited(
       _service.discover(
+        knownHosts: _bridge.available
+            ? _bridge.bonjourHosts.map((item) => item.host)
+            : null,
         onDevice: (device) {
           if (!mounted) return;
           setState(() => _devices.add(device));
@@ -46,6 +64,7 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
         },
       ),
     );
+    if (_bridge.available) unawaited(_bridge.startBonjourDiscovery());
   }
 
   Future<void> _connect() async {
@@ -72,6 +91,7 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
 
   @override
   void dispose() {
+    if (_bridge.available) unawaited(_bridge.stopBonjourDiscovery());
     if (widget.service == null) {
       _service.dispose();
     } else {
@@ -109,6 +129,32 @@ class _DlnaDevicePickerSheetState extends State<DlnaDevicePickerSheet> {
                 ),
               ],
             ),
+            if (widget.showAirPlayOption ??
+                (!kIsWeb && Platform.isIOS && widget.onAirPlayTap != null))
+              Card(
+                margin: const EdgeInsets.symmetric(vertical: 12),
+                color: CupoColors.surfaceElevated,
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(
+                    Icons.airplay_rounded,
+                    color: CupoColors.gold,
+                  ),
+                  title: const Text(
+                    'Apple AirPlay 投屏（推荐 · 酒店/投影直连）',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: const Text(
+                    '系统原生发现，免组播权限，适配绝大多数酒店电视与投影',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: CupoColors.textSecondary,
+                    ),
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _connecting ? null : widget.onAirPlayTap,
+                ),
+              ),
             Row(
               children: [
                 if (_connecting) ...[
@@ -198,12 +244,15 @@ class DlnaCastRemoteView extends StatefulWidget {
     required this.onResumeLocal,
     required this.onStop,
     this.message = '',
+    this.isAirPlay = false,
+    this.onSwitchAirPlayRoute,
   });
 
   final DlnaDevice device;
   final CastDeliveryMode mode;
   final String title, quality, message;
-  final bool isLive, playing;
+  final bool isLive, playing, isAirPlay;
+  final VoidCallback? onSwitchAirPlayRoute;
   final Duration position, duration;
   final ValueChanged<Duration> onSeek;
   final ValueChanged<int> onVolume;
@@ -257,12 +306,16 @@ class _DlnaCastRemoteViewState extends State<DlnaCastRemoteView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  mode.bannerTitle,
+                  widget.isAirPlay
+                      ? 'AirPlay ${mode.bannerTitle}'
+                      : mode.bannerTitle,
                   style: TextStyle(color: color, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  mode.bannerSubtitle,
+                  widget.isAirPlay && !relay
+                      ? '视频由系统播放器直连播放，退出播放页会结束本次 AirPlay。'
+                      : mode.bannerSubtitle,
                   style: const TextStyle(
                     fontSize: 12,
                     height: 1.5,
@@ -383,7 +436,7 @@ class _DlnaCastRemoteViewState extends State<DlnaCastRemoteView> {
                             ),
                         ],
                       ),
-                      if (widget.device.supportsVolume)
+                      if (!widget.isAirPlay && widget.device.supportsVolume)
                         Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
@@ -405,6 +458,12 @@ class _DlnaCastRemoteViewState extends State<DlnaCastRemoteView> {
                         alignment: WrapAlignment.center,
                         spacing: 8,
                         children: [
+                          if (widget.isAirPlay &&
+                              widget.onSwitchAirPlayRoute != null)
+                            TextButton(
+                              onPressed: widget.onSwitchAirPlayRoute,
+                              child: const Text('切换设备'),
+                            ),
                           TextButton(
                             onPressed: widget.onEpisodes,
                             child: Text(widget.isLive ? '切台/换线' : '选集'),
