@@ -8,6 +8,7 @@ import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/episode_version_grouper.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
@@ -356,15 +357,49 @@ class _DetailPageState extends State<DetailPage> {
     try {
       final detailed = _withOrderedRoutes(await detailFuture);
       if (!mounted) return;
+      final currentHistory = _history;
+      int? relocatedRoute;
+      int? relocatedEpisode;
+      if (currentHistory != null) {
+        // Quality tiers are split into separate PlaySources after expansion,
+        // so an old route+episode pair may now point at another release.
+        final located = EpisodeVersionGrouper.locateEpisode(
+          detailed,
+          currentHistory.episodeName,
+        );
+        if (located != null) {
+          relocatedRoute = located.routeIndex;
+          relocatedEpisode = located.episodeIndex;
+        }
+      }
+      var nextHistory = currentHistory;
+      if (nextHistory != null &&
+          relocatedRoute != null &&
+          relocatedEpisode != null &&
+          (nextHistory.routeIndex != relocatedRoute ||
+              nextHistory.episodeIndex != relocatedEpisode)) {
+        nextHistory = nextHistory.copyWith(
+          routeIndex: relocatedRoute,
+          episodeIndex: relocatedEpisode,
+        );
+      }
       setState(() {
         _vod = detailed;
+        _history = nextHistory;
         _isLoadingDetail = false;
         _detailError = '';
-        if (_history != null && _vod.playSources.isNotEmpty) {
-          _selectedRouteIndex =
-              _history!.routeIndex.clamp(0, _vod.playSources.length - 1);
+        if (nextHistory != null && _vod.playSources.isNotEmpty) {
+          final route = (relocatedRoute ?? nextHistory.routeIndex)
+              .clamp(0, _vod.playSources.length - 1);
+          _selectedRouteIndex = route;
+          final episodes = _vod.playSources[route].episodes;
+          final episode = (relocatedEpisode ?? nextHistory.episodeIndex);
+          _selectedChunkIndex = episodes.isEmpty
+              ? 0
+              : episode.clamp(0, episodes.length - 1) ~/ _pageChunkSize;
         } else {
           _selectedRouteIndex = 0;
+          _selectedChunkIndex = 0;
         }
       });
     } catch (e) {
@@ -487,10 +522,12 @@ class _DetailPageState extends State<DetailPage> {
     }
     final bound = !_routeNeedsCloudBinding(source);
     final bindTag = bound ? '已绑定' : '未绑·点此扫码';
+    final routeName =
+        source.name.trim().isNotEmpty ? source.name.trim() : pan.displayName;
     if (pan == PanProvider.baidu) {
-      return '百度网盘 ($count) · $bindTag · 自动: SVIP原画/普通1080P';
+      return '$routeName ($count) · $bindTag · 自动: SVIP原画/普通1080P';
     }
-    return '${pan.displayName} ($count) · $bindTag';
+    return '$routeName ($count) · $bindTag';
   }
 
   String _bindingPromptForRoute(PlaySource source) {

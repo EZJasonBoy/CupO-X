@@ -10,6 +10,7 @@ import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
+import '../../core/utils/episode_version_grouper.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
 import '../pages/detail_page.dart';
@@ -703,13 +704,27 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
 
       final history = widget.sourceManager.storage
           .findWatchHistory(target.siteKey, target.id);
+      var initialRouteIndex = history?.routeIndex ?? 0;
+      var initialEpisodeIndex = history?.episodeIndex ?? 0;
+      if (history != null) {
+        // Quality tiers may have shifted route indices since this history was
+        // saved; locate the saved episode by name instead of trusting them.
+        final located = EpisodeVersionGrouper.locateEpisode(
+          target,
+          history.episodeName,
+        );
+        if (located != null) {
+          initialRouteIndex = located.routeIndex;
+          initialEpisodeIndex = located.episodeIndex;
+        }
+      }
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => PlayerPage.vod(
             sourceManager: widget.sourceManager,
             vod: target,
-            initialRouteIndex: history?.routeIndex ?? 0,
-            initialEpisodeIndex: history?.episodeIndex ?? 0,
+            initialRouteIndex: initialRouteIndex,
+            initialEpisodeIndex: initialEpisodeIndex,
             initialPositionMs: history?.positionMs ?? 0,
             onOpenCloudSettings: () =>
                 _selectTab(5, closeRail: true, focusContent: true),

@@ -14,6 +14,7 @@ import '../storage/storage_service.dart';
 import '../sync/lan_history_sync.dart';
 import '../update/update_service.dart';
 import '../utils/crash_blackbox.dart';
+import '../utils/episode_version_grouper.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/season_matcher.dart';
@@ -940,12 +941,13 @@ class SourceManager extends ChangeNotifier {
           expandedEpisodes.add(ep);
         }
       }
-      expandedSources.add(source.copyWith(
+      final filteredSource = source.copyWith(
         episodes: PanResolver.filterEpisodesBySeason(
           expandedEpisodes,
           targetSeason,
         ),
-      ));
+      );
+      expandedSources.addAll(EpisodeVersionGrouper.groupSource(filteredSource));
     }
 
     return detailed.copyWith(playSources: expandedSources);
