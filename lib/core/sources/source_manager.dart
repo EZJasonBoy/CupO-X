@@ -16,6 +16,7 @@ import '../update/update_service.dart';
 import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
+import '../utils/season_matcher.dart';
 import '../utils/title_cleaner.dart';
 import 'catpaw_bundle_host.dart';
 import 'catvod_js_engine.dart';
@@ -921,6 +922,8 @@ class SourceManager extends ChangeNotifier {
       return detailed;
     }
 
+    final targetSeason = SeasonMatcher.seasonOfTitle(detailed.title) ??
+        SeasonMatcher.seasonOfTitle(item.title);
     final expandedSources = <PlaySource>[];
     for (final source in detailed.playSources) {
       final expandedEpisodes = <PlayEpisode>[];
@@ -937,7 +940,12 @@ class SourceManager extends ChangeNotifier {
           expandedEpisodes.add(ep);
         }
       }
-      expandedSources.add(source.copyWith(episodes: expandedEpisodes));
+      expandedSources.add(source.copyWith(
+        episodes: PanResolver.filterEpisodesBySeason(
+          expandedEpisodes,
+          targetSeason,
+        ),
+      ));
     }
 
     return detailed.copyWith(playSources: expandedSources);

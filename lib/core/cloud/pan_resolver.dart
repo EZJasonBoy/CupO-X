@@ -6,6 +6,7 @@ import '../player/subtitle_support.dart';
 import '../storage/storage_service.dart';
 import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
+import '../utils/season_matcher.dart';
 import '../utils/title_cleaner.dart';
 import 'baidu_drive.dart';
 import 'cloud115_drive.dart';
@@ -267,6 +268,33 @@ class PanResolver {
     return sorted;
   }
 
+  /// Narrows expanded cloud-drive files to the season named by the detail title.
+  ///
+  /// A share labelled “第五季” can still contain earlier seasons in nested
+  /// folders. When [season] is known and at least one expanded file carries
+  /// that season marker (file name or parent directory), drop files that
+  /// explicitly belong to other seasons. Files without any season marker stay
+  /// as a fallback; if no file names [season], the original list is returned
+  /// untouched so plain, unmarked shares keep their previous behaviour.
+  static List<PlayEpisode> filterEpisodesBySeason(
+    List<PlayEpisode> episodes,
+    int? season,
+  ) {
+    if (season == null || episodes.isEmpty) return episodes;
+    final matched = <PlayEpisode>[];
+    final unmarked = <PlayEpisode>[];
+    for (final episode in episodes) {
+      final episodeSeason = SeasonMatcher.seasonOfPath(episode.panPath);
+      if (episodeSeason == season) {
+        matched.add(episode);
+      } else if (episodeSeason == null) {
+        unmarked.add(episode);
+      }
+    }
+    if (matched.isEmpty) return episodes;
+    return [...matched, ...unmarked];
+  }
+
   /// Expands a single cloud-drive share link episode into its full episode list
   /// by recursively enumerating video files in the share.
   Future<List<PlayEpisode>> expandShareEpisodes(
@@ -321,6 +349,7 @@ class PanResolver {
           panFileToken: res.shareCookie,
           panFileName: f.fileName,
           panStoken: metaToken,
+          panPath: f.path,
           panSubtitles: matchedSubs
               .map(
                 (s) => PanSubtitleRef(
@@ -413,6 +442,9 @@ class PanResolver {
         panFileToken: f.shareFidToken,
         panFileName: f.fileName,
         panStoken: stoken,
+        panPath: f.parentDir.trim().isEmpty
+            ? f.fileName
+            : '${f.parentDir}/${f.fileName}',
         panSubtitles: matchedSubs
             .map(
               (s) => PanSubtitleRef(
