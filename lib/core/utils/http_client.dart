@@ -207,11 +207,22 @@ class HttpClient {
     return redactCredentialsInText(trimmed);
   }
 
+  static final _cookieHeader = RegExp(
+    r'''(set-cookie|cookie|cloud115[_-]?cookie)["']?\s*[:=][^\r\n]*''',
+    caseSensitive: false,
+  );
+  static final _cookiePair = RegExp(
+    r'''\b(uid|cid|seid|kid|bduss|stoken|__pus|__puus)["']?\s*(?:[:=]|%3d)\s*(?:"[^"]*"|'[^']*'|[^;\s&,}]+)''',
+    caseSensitive: false,
+  );
+
   /// Redacts all embedded `scheme://user:pass@` credentials and
   /// `Authorization: Basic ...` tokens inside arbitrary error messages or logs.
   static String redactCredentialsInText(String text) {
     if (text.isEmpty) return text;
-    var out = text;
+    var out = text
+        .replaceAllMapped(_cookieHeader, (m) => '${m[1]}=<redacted>')
+        .replaceAllMapped(_cookiePair, (m) => '${m[1]}=<redacted>');
     if (out.contains('@')) {
       out = out.replaceAllMapped(_urlCredentialsPattern, (m) {
         final schemePrefix = m.group(1)!;

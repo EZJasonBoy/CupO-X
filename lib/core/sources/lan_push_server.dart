@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../cloud/cloud115_drive.dart';
 import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart' as cupo_http;
 import 'source_manager.dart';
@@ -17,6 +18,7 @@ enum LanPushType {
   quarkCookie,
   ucCookie,
   baiduCookie,
+  cloud115Cookie,
   tmdbToken;
 
   String get wireName => switch (this) {
@@ -26,6 +28,7 @@ enum LanPushType {
         LanPushType.liveText => 'live_text',
         LanPushType.quarkCookie => 'quark_cookie',
         LanPushType.ucCookie => 'uc_cookie',
+        LanPushType.cloud115Cookie => 'cloud115_cookie',
         LanPushType.baiduCookie => 'baidu_cookie',
         LanPushType.tmdbToken => 'tmdb_token',
       };
@@ -40,6 +43,7 @@ enum LanPushType {
       'live_text' || 'live_m3u' || 'live_txt' => LanPushType.liveText,
       'quark_cookie' || 'quark' => LanPushType.quarkCookie,
       'uc_cookie' || 'uc' => LanPushType.ucCookie,
+      'cloud115_cookie' || '115_cookie' || '115' => LanPushType.cloud115Cookie,
       'baidu_cookie' || 'baidu' => LanPushType.baiduCookie,
       'tmdb_token' || 'tmdb' => LanPushType.tmdbToken,
       _ => null,
@@ -380,6 +384,14 @@ class LanPushServer {
           ok: true,
           message: 'UC 网盘 Cookie 已同步保存',
         );
+
+      case LanPushType.cloud115Cookie:
+        final cookie = Cloud115DriveEngine.normalizeCookieInput(value);
+        if (!Cloud115DriveEngine.hasRequiredCookies(cookie)) {
+          return const LanPushResult(ok: false, message: '115 登录信息不完整');
+        }
+        await manager.storage.setCloud115Cookie(cookie);
+        return const LanPushResult(ok: true, message: '115 网盘已同步保存');
 
       case LanPushType.baiduCookie:
         await manager.storage.setBaiduCookie(value);
@@ -928,6 +940,12 @@ class LanPushServer {
         value: (body['ucCookie'] as String).trim(),
       );
     }
+    for (final key in ['cloud115Cookie', 'cloud115_cookie', '115_cookie', '115']) {
+      final value = body[key];
+      if (value is String && value.trim().isNotEmpty) {
+        return LanPushPayload(type: LanPushType.cloud115Cookie, value: value);
+      }
+    }
     if (body['baiduCookie'] is String &&
         (body['baiduCookie'] as String).trim().isNotEmpty) {
       return LanPushPayload(
@@ -1278,6 +1296,11 @@ button.onclick=async()=>{
         <label style="margin-top:0;" for="baiduCookie">百度网盘 Cookie (BDUSS=...; STOKEN=...)</label>
         <textarea id="baiduCookie" style="min-height:72px;" placeholder="粘贴包含 BDUSS / STOKEN 的百度网盘 Cookie..."></textarea>
         <button class="primary" style="margin-top:10px;" onclick="pushData('baidu_cookie', document.getElementById('baiduCookie').value, this)">推送百度 Cookie</button>
+      </div>
+      <div class="mini-group">
+        <label style="margin-top:0;" for="cloud115Cookie">115 网盘 Cookie</label>
+        <input id="cloud115Cookie" type="password" autocomplete="off" placeholder="粘贴完整的 115 网盘 Cookie" />
+        <button class="primary" style="margin-top:10px;" onclick="pushData('cloud115_cookie', document.getElementById('cloud115Cookie').value, this)">推送 115 Cookie</button>
       </div>
       <div class="mini-group">
         <label style="margin-top:0;" for="tmdbToken">TMDB API Key / Bearer Token</label>

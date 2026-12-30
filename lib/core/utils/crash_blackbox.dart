@@ -38,7 +38,7 @@ class CrashBlackBox {
 
   static final _url = RegExp(r'[a-z][a-z0-9+.-]{0,20}://\S+', caseSensitive: false);
   static final _credential = RegExp(
-      r'''(set-cookie|cookie|authorization|bearer|(?:access[_-]?|refresh[_-]?)?token|secret|password|passwd|pwd|(?:api[_-]?)?key|signature|sign|sig)["']?[ \t]*[:=][^\r\n]*''', caseSensitive: false);
+      r'''(uid|cid|seid|kid|bduss|stoken|__puus|__pus|set-cookie|cookie|authorization|bearer|(?:access[_-]?|refresh[_-]?)?token|secret|password|passwd|pwd|(?:api[_-]?)?key|signature|sign|sig)["']?[ \t]*[:=][^\r\n]*''', caseSensitive: false);
   static final _bearer = RegExp(r'\b(?:bearer|token)\s+\S+', caseSensitive: false);
   static final _ipv6 = RegExp(
       r'(?<![\w:])(?=[\da-f:]*::|(?:[\da-f]{1,4}:){7})(?:[\da-f]{0,4}:){2,7}[\da-f]{0,4}(?![\w:])', caseSensitive: false);

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/cloud/baidu_drive.dart';
+import '../../core/cloud/cloud115_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/player/mpv_error_classifier.dart';
@@ -73,6 +74,8 @@ class _SettingsPageState extends State<SettingsPage> {
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
   CloudAccountInfo? _baiduAccount;
+  CloudAccountInfo? _cloud115Account;
+  bool _checkingCloud115 = false;
   bool _checkingQuark = false;
   bool _checkingUc = false;
   bool _checkingBaidu = false;
@@ -144,6 +147,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _loadAsyncStatuses() async {
     final storage = widget.sourceManager.storage;
+    if (storage.cloud115Cookie.isNotEmpty) unawaited(_checkCloud115());
     final count = await widget.sourceManager.mediaMetaService.getDiskCacheCount();
     if (!mounted) return;
     setState(() => _metaCacheCount = count);
@@ -311,6 +315,8 @@ class _SettingsPageState extends State<SettingsPage> {
           _syncSubscriptionUrlField(storage.subscriptionUrl);
         } else if (payload.type == LanPushType.tmdbToken) {
           _tmdbController.text = storage.tmdbToken;
+        } else if (payload.type == LanPushType.cloud115Cookie) {
+          unawaited(_checkCloud115());
         } else if (payload.type == LanPushType.quarkCookie ||
             payload.type == LanPushType.ucCookie) {
           unawaited(_loadAsyncStatuses());
@@ -576,6 +582,73 @@ class _SettingsPageState extends State<SettingsPage> {
       return '已保存 Cookie（点击刷新或重新绑定）';
     }
     return '未绑定 · 零 AppKey 扫码 / 粘贴 Cookie（SVIP 原画 + 普通号免限速 1080P）';
+  }
+
+  Future<void> _checkCloud115() async {
+    final storage = widget.sourceManager.storage;
+    final cookie = storage.cloud115Cookie;
+    setState(() {
+      _checkingCloud115 = true;
+      _cloud115Account = null;
+    });
+    final info = await widget.sourceManager.panResolver.cloud115.verifyCookie(cookie);
+    if (!mounted) return;
+    setState(() {
+      if (storage.cloud115Cookie == cookie) _cloud115Account = info;
+      _checkingCloud115 = false;
+    });
+  }
+
+  Future<void> _bindCloud115({required bool scan}) async {
+    final manager = widget.sourceManager;
+    final raw = await showDialog<String>(
+      context: context,
+      builder: (_) => scan
+          ? _Cloud115QrLoginDialog(engine: manager.panResolver.cloud115)
+          : const _PasteCookieDialog(
+              title: '手动绑定 115 网盘 Cookie',
+              initialCookie: '',
+              obscure: true,
+            ),
+    );
+    if (!mounted || raw == null) return;
+    final cookie = Cloud115DriveEngine.normalizeCookieInput(raw);
+    if (!Cloud115DriveEngine.hasRequiredCookies(cookie)) {
+      _toast('115 登录信息不完整，请重新粘贴');
+      return;
+    }
+    await manager.storage.setCloud115Cookie(cookie);
+    if (!mounted) return;
+    await _checkCloud115();
+    _toast(_cloud115Account == null ? '已保存，暂未验证登录状态' : '115 网盘绑定成功');
+  }
+
+  String _cloud115Status(bool bound) {
+    if (_checkingCloud115) return '正在校验 115 网盘账号...';
+    if (!bound) return '未绑定 · 支持原画、云端转码和外挂字幕';
+    final info = _cloud115Account;
+    if (info == null) return '已保存登录信息，暂未验证账号状态';
+    final tier = switch (info.vipType) {
+      2 => '永久 VIP',
+      1 => 'VIP 会员',
+      _ => '普通用户',
+    };
+    final quota = info.totalBytes > 0
+        ? ' · 已用 ${formatBytes(info.usedBytes)} / ${formatBytes(info.totalBytes)}'
+        : '';
+    return '已绑定 · $tier$quota';
+  }
+
+  Future<void> _clearCloud115Temp() async {
+    final manager = widget.sourceManager;
+    try {
+      final count = await manager.panResolver.cloud115.clearTempFolder(
+        manager.storage.cloud115Cookie,
+      );
+      _toast('已清理 /CupO-X_Temp 内 $count 个文件');
+    } on Cloud115DriveException catch (e) {
+      _toast(e.message);
+    }
   }
 
   void _toast(String text) {
@@ -886,8 +959,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
               // 2. Quark, UC & Baidu Cloud Binding
               _SettingsSection(
-                title: '网盘绑定 (夸克 / UC / 百度)',
-                subtitle: '夸克 / UC 自动转存 /CupO-X_Temp 原画；百度零 AppKey 扫码双通道（SVIP 原画 / 普通 1080P）',
+                title: '网盘绑定 (夸克 / UC / 百度 / 115)',
+                subtitle: '夸克、UC 和 115 使用 /CupO-X_Temp 自动转存。百度和 115 支持原画与云端转码。',
                 child: Column(
                   children: [
                     _CloudBindCard(
@@ -972,6 +1045,43 @@ class _SettingsPageState extends State<SettingsPage> {
                             key: const ValueKey('settings_baidu_clear_temp_btn'),
                             onPressed: _clearBaiduTemp,
                             child: const Text('清理 /CupO_Temp'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _CloudBindCard(
+                      key: const ValueKey('settings_cloud115_card'),
+                      title: '115 网盘 (115.com)',
+                      statusText: _cloud115Status(
+                        initialized && storage.cloud115Cookie.isNotEmpty,
+                      ),
+                      bound:
+                          initialized && storage.cloud115Cookie.trim().isNotEmpty,
+                      actions: [
+                        FilledButton.icon(
+                          key: const ValueKey('settings_cloud115_qr_btn'),
+                          onPressed: () => _bindCloud115(scan: true),
+                          icon: const Icon(Icons.qr_code_rounded, size: 18),
+                          label: const Text('115 官方扫码'),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('settings_cloud115_paste_btn'),
+                          onPressed: () => _bindCloud115(scan: false),
+                          child: const Text('粘贴 Cookie'),
+                        ),
+                        if (initialized && storage.cloud115Cookie.trim().isNotEmpty)
+                          OutlinedButton(
+                            key: const ValueKey('settings_cloud115_clear_temp_btn'),
+                            onPressed: _clearCloud115Temp,
+                            child: const Text('清理 /CupO-X_Temp'),
+                          ),
+                        if (initialized && storage.cloud115Cookie.isNotEmpty)
+                          TextButton(
+                            onPressed: () async {
+                              await storage.setCloud115Cookie('');
+                              if (mounted) setState(() => _cloud115Account = null);
+                            },
+                            child: const Text('解绑'),
                           ),
                       ],
                     ),
@@ -2802,10 +2912,12 @@ class _PasteCookieDialog extends StatefulWidget {
   const _PasteCookieDialog({
     required this.title,
     required this.initialCookie,
+    this.obscure = false,
   });
 
   final String title;
   final String initialCookie;
+  final bool obscure;
 
   @override
   State<_PasteCookieDialog> createState() => _PasteCookieDialogState();
@@ -2834,7 +2946,10 @@ class _PasteCookieDialogState extends State<_PasteCookieDialog> {
         width: 460,
         child: TextField(
           controller: _ctrl,
-          maxLines: 5,
+          obscureText: widget.obscure,
+          enableSuggestions: false,
+          autocorrect: false,
+          maxLines: widget.obscure ? 1 : 5,
           decoration: const InputDecoration(
             hintText: '粘贴完整的网页端 Cookie 字符串...',
           ),
@@ -2928,6 +3043,136 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
           label: const Text('一键解析导入'),
         ),
       ],
+    );
+  }
+}
+
+
+class _Cloud115QrLoginDialog extends StatefulWidget {
+  const _Cloud115QrLoginDialog({required this.engine});
+  final Cloud115DriveEngine engine;
+
+  @override
+  State<_Cloud115QrLoginDialog> createState() => _Cloud115QrLoginDialogState();
+}
+
+class _Cloud115QrLoginDialogState extends State<_Cloud115QrLoginDialog> {
+  Cloud115QrApp _app = Cloud115QrApp.alipaymini;
+  Cloud115QrSession? _session;
+  int _sessionSeq = 0;
+  Timer? _timer;
+  bool _retry = false;
+  String _status = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _close([String? cookie]) {
+    _timer?.cancel();
+    _sessionSeq++;
+    Navigator.of(context).pop(cookie);
+  }
+
+  Future<void> _start() async {
+    final seq = ++_sessionSeq;
+    _timer?.cancel();
+    setState(() {
+      _session = null;
+      _retry = false;
+      _status = '正在生成二维码...';
+    });
+    try {
+      final session = await widget.engine.createQrLoginSession(app: _app);
+      if (!mounted || seq != _sessionSeq) return;
+      setState(() {
+        _session = session;
+        _status = '请用手机 115 App 扫码';
+      });
+      _schedulePoll(session, seq);
+    } on Cloud115DriveException catch (e) {
+      if (!mounted || seq != _sessionSeq) return;
+      setState(() {
+        _retry = true;
+        _status = e.message;
+      });
+    }
+  }
+
+  void _schedulePoll(Cloud115QrSession session, int seq) {
+    _timer = Timer(const Duration(seconds: 2), () async {
+      final res = await widget.engine.pollQrLogin(session);
+      if (!mounted || seq != _sessionSeq) return;
+      if (res.status == Cloud115QrStatus.confirmed) {
+        _close(res.cookie);
+        return;
+      }
+      setState(() {
+        if (res.status == Cloud115QrStatus.scanned) {
+          _status = '已扫码，请在手机上确认登录';
+        } else if (res.status == Cloud115QrStatus.expired ||
+            res.status == Cloud115QrStatus.error) {
+          _retry = true;
+          _session = null;
+          _status = res.message.isEmpty ? '二维码已过期或取消' : res.message;
+        }
+      });
+      if (!_retry) _schedulePoll(session, seq);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return CallbackShortcuts(
+      bindings: {
+        for (final key in [LogicalKeyboardKey.escape,
+          LogicalKeyboardKey.browserBack, LogicalKeyboardKey.goBack])
+          SingleActivator(key): () => _close(),
+      },
+      child: AlertDialog(
+        scrollable: true,
+        title: const Text('115 网盘官方扫码登录'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButton<Cloud115QrApp>(
+              value: _app,
+              items: [
+                for (final app in Cloud115QrApp.values)
+                  DropdownMenuItem(value: app, child: Text(app.label)),
+              ],
+              onChanged: (app) {
+                if (app == null || app == _app) return;
+                _app = app;
+                _start();
+              },
+            ),
+            Text(_app == Cloud115QrApp.alipaymini
+                ? '默认通道不影响手机和网页端登录'
+                : '同一通道已登录的设备可能会退出'),
+            const SizedBox(height: 12),
+            if (_session != null)
+              QrImageView(data: _session!.qrUrl, size: 220, backgroundColor: Colors.white)
+            else if (!_retry)
+              const CircularProgressIndicator(),
+            const SizedBox(height: 12),
+            Text(_status, textAlign: TextAlign.center),
+            if (_retry)
+              OutlinedButton(onPressed: _start, child: const Text('刷新二维码')),
+          ],
+        ),
+        actions: [
+          TextButton(autofocus: true, onPressed: () => _close(), child: const Text('关闭')),
+        ],
+      ),
     );
   }
 }

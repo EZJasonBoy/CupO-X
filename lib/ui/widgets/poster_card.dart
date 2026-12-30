@@ -80,6 +80,7 @@ class PosterCard extends StatefulWidget {
             ? switch (ep.panProvider) {
                 'quark' => PanProvider.quark,
                 'uc' => PanProvider.uc,
+                'cloud115' => PanProvider.cloud115,
                 'baidu' => PanProvider.baidu,
                 _ => PanResolver.detectProvider(ep.url),
               }
@@ -89,6 +90,7 @@ class PosterCard extends StatefulWidget {
           addProvider(switch (p) {
             PanProvider.quark => '夸克',
             PanProvider.uc => 'UC',
+            PanProvider.cloud115 => '115',
             PanProvider.baidu => '百度',
           });
         }
@@ -97,6 +99,7 @@ class PosterCard extends StatefulWidget {
         final lowerName = src.name.toLowerCase();
         if (lowerName.contains('夸克')) addProvider('夸克');
         if (lowerName.contains('uc')) addProvider('UC');
+        if (lowerName.contains('115')) addProvider('115');
         if (lowerName.contains('百度')) addProvider('百度');
       }
     }

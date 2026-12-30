@@ -170,8 +170,11 @@ void main() {
     expect(find.text('影院设置'), findsOneWidget);
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
-    expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.38 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('网盘绑定 (夸克 / UC / 百度 / 115)'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_cloud115_card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_cloud115_qr_btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_cloud115_paste_btn')), findsOneWidget);
+    expect(find.text('CupO-X v1.0.39 · 跨平台原生 4K 影院'), findsOneWidget);
     final diagnostics = find.text('崩溃诊断日志');
     await tester.ensureVisible(diagnostics);
     await tester.tap(diagnostics);

@@ -855,12 +855,14 @@ class PanSiteEngine {
   List<PlaySource> _extractPanPlaySources(Element docOrCard, String rawHtml) {
     final quarkEpisodes = <PlayEpisode>[];
     final ucEpisodes = <PlayEpisode>[];
+    final cloud115Episodes = <PlayEpisode>[];
     final baiduEpisodes = <PlayEpisode>[];
     final indexByKey = <String, int>{};
 
     List<PlayEpisode> listFor(PanProvider provider) => switch (provider) {
           PanProvider.quark => quarkEpisodes,
           PanProvider.uc => ucEpisodes,
+          PanProvider.cloud115 => cloud115Episodes,
           PanProvider.baidu => baiduEpisodes,
         };
 
@@ -1013,6 +1015,9 @@ class PanSiteEngine {
     }
     if (baiduEpisodes.isNotEmpty) {
       sources.add(PlaySource(name: '百度网盘', episodes: baiduEpisodes));
+    }
+    if (cloud115Episodes.isNotEmpty) {
+      sources.add(PlaySource(name: '115 网盘', episodes: cloud115Episodes));
     }
     return sources;
   }

@@ -337,6 +337,7 @@ class LocalStreamProxy {
   HttpServer? _server;
   Future<HttpServer>? _startFuture;
   HttpClient? _client;
+  HttpClient? _cloud115Client;
   bool _disposed = false;
 
   int _currentBufferedBytes = 0;
@@ -354,6 +355,31 @@ class LocalStreamProxy {
   /// A shared block counts against each budget that retains it.
   int get currentTotalMemoryBytes => _currentTotalMemoryBytes;
   int get peakTotalMemoryBytes => _peakTotalMemoryBytes;
+
+  static const int defaultCloud115MaxConcurrency = 4;
+  static const _cloud115Domains = ['115.com', '115cdn.com', '115cdn.net', 'anxia.com'];
+
+  static bool isCloud115Host(String url) {
+    final host = url.contains('/')
+        ? Uri.tryParse(url)?.host.toLowerCase() ?? ''
+        : url.toLowerCase();
+    return _cloud115Domains.any((d) => host == d || host.endsWith('.$d'));
+  }
+
+  // 跨域 CDN 可续签并使用播放票据，账号登录字段仅用于 115 服务域。
+  static final _loginField = RegExp(
+    r'^\s*(?:UID|CID|SEID|KID)\s*=',
+    caseSensitive: false,
+  );
+
+  static String cloud115MediaCookie(String cookie, String host) {
+    if (isCloud115Host(host)) return cookie;
+    return cookie.split(';').where((p) => !_loginField.hasMatch(p)).join(';').trim();
+  }
+
+  static bool isCloud115Stream(String url, [Map<String, String> headers = const {}]) =>
+      isCloud115Host(url) || headers.entries.any((h) =>
+          h.key.toLowerCase() == 'referer' && isCloud115Host(h.value));
 
   /// Returns true when [url] belongs to Quark or UC Cloud Drive CDN/API hosts
   /// where non-VIP original downloads enforce strict concurrency & UID caps.
@@ -407,7 +433,9 @@ class LocalStreamProxy {
     String url, {
     Map<String, String> headers = const {},
     DateTime? now,
-  }) => isQuarkOrUcStream(url, headers)
+  }) => isCloud115Stream(url, headers)
+      ? min(maxConcurrency, defaultCloud115MaxConcurrency)
+      : isQuarkOrUcStream(url, headers)
       ? effectiveQuarkNonVipConcurrency(now: now)
       : nonVipConcurrency;
 
@@ -962,13 +990,22 @@ class LocalStreamProxy {
       max(maxConcurrency, multiMirrorConcurrency),
       max(nonVipConcurrency, quarkNonVipConcurrency),
     );
+    _client = _newClient(max(maxNeededConn * 2, 64));
+  }
+
+  HttpClient _newClient(int limit) {
     final client = HttpClient()
       ..autoUncompress = false
-      ..maxConnectionsPerHost = max(maxNeededConn * 2, 64)
+      ..maxConnectionsPerHost = limit
       ..connectionTimeout = connectTimeout
       ..idleTimeout = const Duration(seconds: 30);
     dohResolver.configureDirectHttpClient(client, directAll: true);
-    _client = client;
+    return client;
+  }
+
+  HttpClient? _clientFor(bool cloud115) {
+    if (!cloud115 || _client == null) return _client;
+    return _cloud115Client ??= _newClient(defaultCloud115MaxConcurrency);
   }
 
   Future<HttpServer> _startServer() async {
@@ -1056,7 +1093,8 @@ class LocalStreamProxy {
         lowerPrimary.contains('baidupcs.com') ||
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
-    final startNonVipBoost = isVip == false && !isPlaylistUrl(upstreamUrl);
+    final is115 = isCloud115Stream(upstreamUrl, headers);
+    final startNonVipBoost = !is115 && isVip == false && !isPlaylistUrl(upstreamUrl);
     final isQuarkOrUc = isQuarkOrUcStream(upstreamUrl, headers);
 
     // Strip redundant `Origin` header on Quark/UC CDN requests to stay aligned
@@ -1068,11 +1106,13 @@ class LocalStreamProxy {
           }
         : headers;
 
-    final baseCap = (isMultiMirror || isBaiduPcs)
+    final baseCap = is115
+        ? min(maxConcurrency, defaultCloud115MaxConcurrency)
+        : (isMultiMirror || isBaiduPcs)
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
     final quarkNonVipCap = effectiveQuarkNonVipConcurrency();
-    final nonVipSafeCap = isQuarkOrUc
+    final nonVipSafeCap = is115 ? baseCap : isQuarkOrUc
         ? (isMultiMirror ? max(baseCap, quarkNonVipCap) : quarkNonVipCap)
         : max(baseCap, nonVipConcurrency);
     final targetCap = startNonVipBoost ? nonVipSafeCap : baseCap;
@@ -1109,6 +1149,7 @@ class LocalStreamProxy {
       upstreamUrl: upstreamUrl,
       mirrorUrls: uniqueMirrors,
       initialHeaders: effectiveHeaders,
+      isCloud115: is115,
       streamConcurrencyCap: targetCap,
       nonVipTargetConcurrency: nonVipSafeCap,
       nonVipFirstChunkSize: nonVipFirstChunk,
@@ -1408,6 +1449,8 @@ class LocalStreamProxy {
     final client = _client;
     _client = null;
     client?.close(force: true);
+    _cloud115Client?.close(force: true);
+    _cloud115Client = null;
 
     final server = _server;
     _server = null;
@@ -1657,7 +1700,7 @@ class LocalStreamProxy {
   Future<({Uint8List bytes, String contentType})> _doFetchSubtitlePayload(
     _RegisteredSubtitle entry,
   ) async {
-    final client = _client;
+    final client = _clientFor(isCloud115Stream(entry.url, entry.headers));
     if (client == null || _disposed) {
       throw const _NonRetryableUpstreamException(HttpStatus.serviceUnavailable);
     }
@@ -2075,7 +2118,7 @@ class LocalStreamProxy {
     bool preferResolvedUrl = false,
     String? targetUrlOverride,
   }) async {
-    final client = _client;
+    final client = _clientFor(entry.isCloud115);
     if (client == null ||
         _disposed ||
         entry.disposed ||
@@ -2106,7 +2149,7 @@ class LocalStreamProxy {
         throw const _CancelledException();
       }
 
-      final headers = entry.buildUpstreamHeaders(extraHeaders);
+      final headers = entry.buildUpstreamHeaders(currentUri, extraHeaders);
       headers.forEach((key, value) {
         req.headers.set(key, value);
       });
@@ -3561,6 +3604,7 @@ class _RegisteredStream {
     required this.upstreamUrl,
     required List<String> mirrorUrls,
     required Map<String, String> initialHeaders,
+    required this.isCloud115,
     required this.streamConcurrencyCap,
     required this.nonVipTargetConcurrency,
     required this.nonVipFirstChunkSize,
@@ -3598,6 +3642,7 @@ class _RegisteredStream {
   final String token;
   final String upstreamUrl;
   final List<_MirrorState> mirrors;
+  final bool isCloud115;
   int streamConcurrencyCap;
   final int nonVipTargetConcurrency;
   final int nonVipFirstChunkSize;
@@ -3993,16 +4038,17 @@ class _RegisteredStream {
     return out;
   }
 
-  Map<String, String> buildUpstreamHeaders(Map<String, String> extra) {
+  Map<String, String> buildUpstreamHeaders(Uri target, Map<String, String> extra) {
     final out = <String, String>{};
     _baseHeaders.forEach((k, v) {
       if (k.toLowerCase() != 'cookie' && k.toLowerCase() != 'range') {
         out[k] = v;
       }
     });
-    if (_cookie.trim().isNotEmpty) {
-      out['Cookie'] = _cookie;
-    }
+    final cookie = isCloud115 && !LocalStreamProxy._isSameOrigin(Uri.parse(upstreamUrl), target)
+        ? LocalStreamProxy.cloud115MediaCookie(_cookie, target.host)
+        : _cookie;
+    if (cookie.isNotEmpty) out['Cookie'] = cookie;
     out.addAll(extra);
     return out;
   }
@@ -4198,6 +4244,7 @@ class _RangeSession {
   }
 
   void _armHeadHedgeTimer(int headIndex) {
+    if (entry.isCloud115) return;
     if (_cancelToken.isCancelled || entry.disposed) return;
     final state = _inFlightChunks[headIndex];
     if (state == null || state.hedged) return;
@@ -4366,7 +4413,7 @@ class _RangeSession {
       // chunk is not even in flight may borrow one extra slot: FFmpeg keeps the
       // old connection open until the new Range response arrives, so after a
       // seek the old session would otherwise starve the request replacing it.
-      final slotLimit = idx == _nextWriteIndex
+      final slotLimit = !entry.isCloud115 && idx == _nextWriteIndex
           ? allowedConcurrency + 1
           : allowedConcurrency;
       if (entry.totalInFlight >= slotLimit) {
@@ -4457,6 +4504,7 @@ class _RangeSession {
     // chunk 0 measures < 500 KB/s per connection, automatically switch
     // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
     if (index == 0 &&
+        !entry.isCloud115 &&
         entry.isVipAccount == null &&
         !entry.isNonVipBoost &&
         data.length >= 64 * 1024 &&

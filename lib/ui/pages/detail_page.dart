@@ -40,6 +40,8 @@ class DetailPage extends StatefulWidget {
         return PanProvider.quark;
       case 'uc':
         return PanProvider.uc;
+      case 'cloud115':
+        return PanProvider.cloud115;
       case 'baidu':
         return PanProvider.baidu;
     }
@@ -57,6 +59,7 @@ class DetailPage extends StatefulWidget {
 
   static PanProvider? _nameProvider(String name) {
     final lower = name.toLowerCase();
+    if (lower.contains('115')) return PanProvider.cloud115;
     if (lower.contains('百度')) return PanProvider.baidu;
     if (lower.contains('夸克')) return PanProvider.quark;
     if (lower.contains('uc')) return PanProvider.uc;
@@ -87,6 +90,7 @@ class DetailPage extends StatefulWidget {
       PanProvider.quark => '[夸克]',
       PanProvider.uc => '[UC]',
       PanProvider.baidu => '[百度]',
+      PanProvider.cloud115 => '[115]',
     };
     final bodyMaxLen = (maxLen - prefix.length - 1).clamp(10, maxLen);
     final rawCandidate = _chooseCleanCandidate(ep, provider);
@@ -103,7 +107,7 @@ class DetailPage extends StatefulWidget {
     final fileName = ep.panFileName.trim();
     final isGenericName = name.isEmpty ||
         RegExp(
-          r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
+          r'^(?:夸克|UC|百度|115)?\s*(?:网盘)?\s*#?\d+$',
           caseSensitive: false,
         ).hasMatch(name) ||
         name == provider.displayName;
@@ -129,7 +133,7 @@ class DetailPage extends StatefulWidget {
         .replaceAll(RegExp(r'[【\[](?:更多|关注|微信|资源|分享|首发|压制|字幕组)[^】\]]*[】\]]'), ' ')
         .replaceAll(
           RegExp(
-            r'(?:百度网盘|夸克网盘|UC\s*网盘|网盘资源|转存观看|复制链接|立即下载)',
+            r'(?:115\s*网盘|百度网盘|夸克网盘|UC\s*网盘|网盘资源|转存观看|复制链接|立即下载)',
             caseSensitive: false,
           ),
           ' ',
@@ -444,6 +448,10 @@ class _DetailPageState extends State<DetailPage> {
       if (provider == PanProvider.uc && storage.ucCookie.trim().isEmpty) {
         return true;
       }
+      if (provider == PanProvider.cloud115 &&
+          storage.cloud115Cookie.trim().isEmpty) {
+        return true;
+      }
       if (provider == PanProvider.baidu &&
           storage.baiduCookie.trim().isEmpty) {
         return true;
@@ -490,12 +498,14 @@ class _DetailPageState extends State<DetailPage> {
     return switch (pan) {
       PanProvider.baidu =>
         '该线路为百度网盘资源（自动适配 SVIP 原画 / 普通 1080P 免限速），扫码或粘贴 Cookie 绑定后即可秒播。',
+      PanProvider.cloud115 =>
+        '该线路为 115 网盘资源，请扫码登录或粘贴 Cookie 后播放原画或云端转码。',
       PanProvider.quark =>
         '该线路为夸克网盘 4K 原画资源，扫码登录或粘贴 Cookie 后即可免转码秒播。',
       PanProvider.uc =>
         '该线路为 UC 网盘 4K 原画资源，绑定 UC Cookie 后即可免转码秒播。',
       null =>
-        '该线路为 4K 原画网盘资源，绑定夸克 / UC / 百度账号后即可免转码秒播。',
+        '该线路为 4K 原画网盘资源，绑定夸克 / UC / 百度 / 115 账号后即可免转码秒播。',
     };
   }
 

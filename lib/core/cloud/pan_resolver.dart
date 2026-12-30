@@ -8,6 +8,7 @@ import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 import 'baidu_drive.dart';
+import 'cloud115_drive.dart';
 import 'local_stream_proxy.dart';
 import 'quark_drive.dart';
 import 'uc_drive.dart';
@@ -15,7 +16,8 @@ import 'uc_drive.dart';
 enum PanProvider {
   quark,
   uc,
-  baidu;
+  baidu,
+  cloud115;
 
   String get id => name;
 
@@ -23,6 +25,7 @@ enum PanProvider {
         PanProvider.quark => '夸克网盘',
         PanProvider.uc => 'UC 网盘',
         PanProvider.baidu => '百度网盘',
+        PanProvider.cloud115 => '115 网盘',
       };
 }
 
@@ -79,9 +82,11 @@ class PanResolver {
     QuarkDriveEngine? quarkDrive,
     UcDriveEngine? ucDrive,
     BaiduDriveEngine? baiduDrive,
+    Cloud115DriveEngine? cloud115Drive,
     LocalStreamProxy? streamProxy,
   })  : quark = quarkDrive ?? QuarkDriveEngine(httpClient: httpClient),
         uc = ucDrive ?? UcDriveEngine(httpClient: httpClient),
+        cloud115 = cloud115Drive ?? Cloud115DriveEngine(httpClient: httpClient),
         baidu = baiduDrive ?? BaiduDriveEngine(httpClient: httpClient),
         streamProxy = streamProxy ??
             LocalStreamProxy(dohResolver: httpClient?.dohResolver);
@@ -90,10 +95,11 @@ class PanResolver {
   final QuarkDriveEngine quark;
   final UcDriveEngine uc;
   final BaiduDriveEngine baidu;
+  final Cloud115DriveEngine cloud115;
   final LocalStreamProxy streamProxy;
 
   static final RegExp _anyPanUrlRegex = RegExp(
-    r'''(?:https?://|//|(?<![A-Za-z0-9.-]))(?:(?:pan\.quark\.cn|drive\.uc\.cn)/s/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com/(?:s/[A-Za-z0-9_-]+|share/init\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*))(?:\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?(?:#[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?''',
+    r'''(?:https?://|//|(?<![A-Za-z0-9.-]))(?:(?:pan\.quark\.cn|drive\.uc\.cn|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com))/s/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com/(?:s/[A-Za-z0-9_-]+|share/init\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*))(?:\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?(?:#[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?''',
     caseSensitive: false,
   );
   static final RegExp _nearbyPasscodeRegex = RegExp(
@@ -139,6 +145,9 @@ class PanResolver {
         lower.contains('yun.baidu.com/share/init')) {
       return PanProvider.baidu;
     }
+    if (Cloud115DriveEngine.parseShareUrl(lower) != null) {
+      return PanProvider.cloud115;
+    }
     return null;
   }
 
@@ -146,6 +155,15 @@ class PanResolver {
 
   static ParsedPanLink? parsePanUrl(String url, {String fallbackPasscode = ''}) {
     var normalized = normalizeEscapedUrls(url).trim();
+    final share = Cloud115DriveEngine.parseShareUrl(normalized);
+    if (share != null) {
+      return ParsedPanLink(
+        provider: PanProvider.cloud115,
+        pwdId: share.shareCode,
+        canonicalUrl: 'https://115cdn.com/s/${share.shareCode}',
+        passcode: share.passcode.isEmpty ? fallbackPasscode : share.passcode,
+      );
+    }
     if (normalized.startsWith('//')) {
       normalized = 'https:$normalized';
     } else if (!normalized.startsWith('http://') &&
@@ -211,7 +229,9 @@ class PanResolver {
             ? normalizedText.length
             : (match.end + 100);
         final trailing = normalizedText.substring(windowStart, windowEnd);
-        final pwdMatch = _nearbyPasscodeRegex.firstMatch(trailing);
+        final pwdMatch = _nearbyPasscodeRegex.firstMatch(
+          trailing.split(_anyPanUrlRegex).first,
+        );
         if (pwdMatch != null) {
           parsed = ParsedPanLink(
             provider: parsed.provider,
@@ -317,7 +337,16 @@ class PanResolver {
     final List<CloudShareFile> files;
     final List<CloudShareFile> shareSubtitles;
     final String stoken;
-    if (parsed.provider == PanProvider.quark) {
+    if (parsed.provider == PanProvider.cloud115) {
+      final media = await cloud115.listShareMedia(
+        parsed.pwdId,
+        passcode: parsed.passcode,
+        cookie: storage.cloud115Cookie,
+      );
+      files = media.videos;
+      shareSubtitles = media.subtitles;
+      stoken = '';
+    } else if (parsed.provider == PanProvider.quark) {
       final cookie = storage.quarkCookie;
       stoken = await quark.getShareStoken(
         parsed.pwdId,
@@ -498,6 +527,26 @@ class PanResolver {
       );
     }
 
+    if (parsed.provider == PanProvider.cloud115) {
+      return cloud115.resolveDirectStream(
+        shareCode: parsed.pwdId,
+        passcode: parsed.passcode,
+        fid: targetEpisode.panFid,
+        fileName: targetFileName,
+        cookie: cookie,
+        forceRefresh: forceRefresh,
+        siblingSubtitles: [
+          for (final sub in targetEpisode.panSubtitles)
+            Cloud115ShareFile(fid: sub.fid, fileName: sub.fileName),
+        ],
+        onCookieUpdated: (updated) async {
+          if (storage.cloud115Cookie.trim() == cookie) {
+            await storage.setCloud115Cookie(updated);
+          }
+        },
+      );
+    }
+
     final ucSiblingSubtitles = targetEpisode.panSubtitles
         .map(
           (s) => CloudShareFile(
@@ -617,6 +666,7 @@ class PanResolver {
     if (error is PanAuthRequiredException) return error.message;
     if (error is QuarkDriveException) return error.message;
     if (error is UcDriveException) return error.message;
+    if (error is Cloud115DriveException) return error.message;
     if (error is BaiduDriveException) return error.message;
 
     if (error is DioException) {
@@ -685,6 +735,16 @@ class PanResolver {
   }
 
   String _requireCookie(PanProvider provider) {
+    if (provider == PanProvider.cloud115) {
+      final cookie = storage.cloud115Cookie.trim();
+      if (!Cloud115DriveEngine.hasRequiredCookies(cookie)) {
+        throw const PanAuthRequiredException(
+          provider: PanProvider.cloud115,
+          message: '请先前往「设置 → 网盘绑定」扫码登录 115 网盘或粘贴 Cookie。',
+        );
+      }
+      return cookie;
+    }
     if (provider == PanProvider.quark) {
       final cookie = storage.quarkCookie.trim();
       if (cookie.isEmpty) {

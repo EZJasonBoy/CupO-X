@@ -42,6 +42,7 @@ class StorageService {
   static const String _kSearchHistory = 'cupox.search_history';
   static const String _kQuarkCookie = 'cupox.quark_cookie';
   static const String _kUcCookie = 'cupox.uc_cookie';
+  static const String _kCloud115Cookie = 'cupox.cloud115_cookie';
   static const String _kBaiduCookie = 'cupox.baidu_cookie';
   static const String _kDoubanScrapeEnabled = 'cupox.douban_scrape_enabled';
   static const String _kTmdbToken = 'cupox.tmdb_token';
@@ -556,6 +557,12 @@ class StorageService {
 
   Future<void> setUcCookie(String cookie) async {
     await _requirePrefs.setString(_kUcCookie, cookie.trim());
+  }
+
+  String get cloud115Cookie => _requirePrefs.getString(_kCloud115Cookie) ?? '';
+
+  Future<void> setCloud115Cookie(String cookie) async {
+    await _requirePrefs.setString(_kCloud115Cookie, cookie.trim());
   }
 
   String get baiduCookie => _requirePrefs.getString(_kBaiduCookie) ?? '';

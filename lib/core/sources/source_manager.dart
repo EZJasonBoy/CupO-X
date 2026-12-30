@@ -159,12 +159,13 @@ class SourceManager extends ChangeNotifier {
   String get homeError => _homeError;
   bool get isInitialized => _initialized;
 
-  /// Returns true once the user has bound Quark, UC, or Baidu cloud drive Cookie.
+  /// Returns true once the user has bound Quark, UC, Baidu, or 115 cloud drive Cookie.
   bool get hasCloudDriveBound =>
       storage.isInitialized &&
       (storage.quarkCookie.trim().isNotEmpty ||
           storage.ucCookie.trim().isNotEmpty ||
-          storage.baiduCookie.trim().isNotEmpty);
+          storage.baiduCookie.trim().isNotEmpty ||
+          storage.cloud115Cookie.trim().isNotEmpty);
 
   /// Returns `true` when [siteKey] corresponds to a cloud-drive pan site,
   /// `false` for a direct CMS/HTTP streaming site, or `null` when unknown /
@@ -946,6 +947,10 @@ class SourceManager extends ChangeNotifier {
     'quark.cn',
     'uc.cn',
     'ucweb.com',
+    '115.com',
+    '115cdn.com',
+    '115cdn.net',
+    'anxia.com',
     'baidupcs.com',
     'pcs.baidu.com',
     'pan.baidu.com',

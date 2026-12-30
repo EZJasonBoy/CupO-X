@@ -1190,7 +1190,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (shouldAutoClearError) {
       debugPrint(
         '[PlayerPage] Auto-cleared mpv stream error after playback '
-        'advanced to ${pos.inMilliseconds}ms: $_errorMessage',
+        'advanced to ${pos.inMilliseconds}ms: ${CrashBlackBox.sanitize(_errorMessage)}',
       );
       setState(() => _errorMessage = '');
     }
@@ -1346,14 +1346,14 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_castDevice != null || _localMediaChanged) return;
         if (_isDisposing || !mounted || err.trim().isEmpty) return;
         if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
-          debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
+          debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: ${CrashBlackBox.sanitize(err)}');
           return;
         }
         if (_tryAutoFallbackOnError(err)) {
           return;
         }
         setState(() {
-          _errorMessage = '播放异常：$err';
+          _errorMessage = '播放异常：${CrashBlackBox.sanitize(err)}';
           _streamErrorSelfHeal.recordStreamError(_position);
           _showOsd = true;
         });
@@ -2850,9 +2850,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _bufferingPercent = 0;
       _publishProgress();
       _publishBufferStatus();
-      _resolvingHint = ep.panProvider == 'baidu'
-          ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
-          : (ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...');
+      _resolvingHint = switch (ep.panProvider) {
+        'cloud115' => '正在解析 115 网盘原画和云端转码...',
+        'baidu' => '正在解析百度网盘 (会员原画 / 1080P 免限速)...',
+        _ => ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...',
+      };
       _qualityLabel = ep.panProvider == 'baidu'
           ? '自动'
           : (ep.isPanLink ? '4K 原画' : '直链');
@@ -2917,6 +2919,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final providerLabel = switch (ep.panProvider) {
         'quark' => '夸克网盘',
         'uc' => 'UC 网盘',
+        'cloud115' => '115 网盘',
         'baidu' => '百度网盘',
         _ => '视频源',
       };
@@ -2985,7 +2988,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _publishProgress();
       _publishBufferStatus();
       _activeDoviEngine = ActiveDoviEngine.none;
-      _resolvingHint = shouldUseProxy
+      _resolvingHint = shouldUseProxy &&
+              LocalStreamProxy.isCloud115Stream(variant.url, variant.headers)
+          ? '正在缓冲 115 网盘资源 (${variant.label})...'
+          : shouldUseProxy
           ? (LocalStreamProxy.isHlsPlaylistUrl(variant.url)
               ? '正在启动 ${proxy.hlsPrefetchCount} 路并发 HLS 预取缓冲 (${variant.label})...'
               : (variant.isVip == false
@@ -3123,7 +3129,9 @@ class _PlayerPageState extends State<PlayerPage> {
       bool isUc(String h) => h.contains('uc.cn') || h.contains('ucweb.com');
       bool isBaidu(String h) =>
           h.contains('baidu.com') || h.contains('baidupcs.com');
-      return (isQuark(subHost) && isQuark(streamHost)) ||
+      bool is115(String h) => LocalStreamProxy.isCloud115Host(h);
+      return (is115(subHost) && is115(streamHost)) ||
+          (isQuark(subHost) && isQuark(streamHost)) ||
           (isUc(subHost) && isUc(streamHost)) ||
           (isBaidu(subHost) && isBaidu(streamHost));
     }
@@ -3264,7 +3272,7 @@ class _PlayerPageState extends State<PlayerPage> {
           final token = LocalStreamProxy.subtitleTokenFromUrl(proxiedUrl);
           if (token != null) _externalSubtitleProxyTokens.add(token);
         } catch (e) {
-          debugPrint('[PlayerPage] registerSubtitleProxy failed: $e');
+          debugPrint('[PlayerPage] registerSubtitleProxy failed: ${e.runtimeType}');
           continue;
         }
       }
@@ -3286,7 +3294,7 @@ class _PlayerPageState extends State<PlayerPage> {
           lang.isNotEmpty ? lang : 'auto',
         ]);
       } catch (e) {
-        debugPrint('[PlayerPage] sub-add failed for $title: $e');
+        debugPrint('[PlayerPage] sub-add failed: ${e.runtimeType}');
       }
     }
   }
