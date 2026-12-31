@@ -712,6 +712,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
         final located = EpisodeVersionGrouper.locateEpisode(
           target,
           history.episodeName,
+          preferredRouteIndex: history.routeIndex,
         );
         if (located != null) {
           initialRouteIndex = located.routeIndex;

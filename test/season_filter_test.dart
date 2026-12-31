@@ -4,6 +4,7 @@ import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/episode_version_grouper.dart';
 import 'package:cupo_x/core/utils/season_matcher.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,7 +13,7 @@ void main() {
   group('Season filter for expanded cloud shares', () {
     PlayEpisode episode(String name, String path) => PlayEpisode(
           name: name,
-          url: 'https://pan.quark.cn/s/b581d5e5171e',
+          url: 'https://pan.example.invalid/s/demo1111aaaa',
           panProvider: 'quark',
           panFid: 'fid-$name',
           panFileName: name,
@@ -106,6 +107,37 @@ void main() {
       );
     });
 
+    test('filters expanded 115 paths by season before grouping quality', () {
+      final files = [
+        for (final season in [4, 5])
+          for (final quality in ['1080p', '2160p'])
+            for (final n in [2, 1])
+              PlayEpisode(
+                name: '0$n',
+                url: 'https://cloud115.example.invalid/s/demo1111aaaa',
+                panProvider: 'cloud115',
+                panFid: '$season-$quality-$n',
+                panFileName: '0$n.mp4',
+                panPath: '合集/第$season季/$quality/EP01-24/0$n.mp4',
+              ),
+      ];
+      final filtered = PanResolver.filterEpisodesBySeason(files, 5);
+      expect(filtered, hasLength(4));
+      final groups = EpisodeVersionGrouper.groupSource(
+        PlaySource(name: '115', episodes: filtered),
+      );
+      expect(groups.map((group) => group.name), [
+        '115 · 4K 2160P',
+        '115 · 1080P',
+      ]);
+      expect(groups.expand((group) => group.episodes).map((e) => e.panFid), [
+        '5-2160p-1',
+        '5-2160p-2',
+        '5-1080p-1',
+        '5-1080p-2',
+      ]);
+    });
+
     test('loadDetail applies the title season after merging expanded shares',
         () async {
       SharedPreferences.setMockInitialValues({});
@@ -133,9 +165,9 @@ void main() {
         episode('预告片', '花絮/预告片.mp4'),
       ];
       final item = VodItem(
-        id: '125975',
-        siteKey: 'wogg_4k',
-        siteName: '玩偶哥哥',
+        id: 'demo-season-5',
+        siteKey: 'demo_pan_site',
+        siteName: '测试网盘站',
         title: '克拉克森的农场 第五季',
         playSources: [
           PlaySource(name: '夸克网盘', episodes: episodes),

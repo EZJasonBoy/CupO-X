@@ -366,6 +366,7 @@ class _DetailPageState extends State<DetailPage> {
         final located = EpisodeVersionGrouper.locateEpisode(
           detailed,
           currentHistory.episodeName,
+          preferredRouteIndex: currentHistory.routeIndex,
         );
         if (located != null) {
           relocatedRoute = located.routeIndex;
