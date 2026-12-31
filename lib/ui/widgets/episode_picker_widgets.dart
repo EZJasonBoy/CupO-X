@@ -63,7 +63,7 @@ abstract final class EpisodePickerHelper {
   static const double minTileHeight = 46.0;
 
   static final RegExp _genericPanNamePattern = RegExp(
-    r'^(?:(?:夸克|UC|百度)\s*网盘|(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+)$',
+    r'^(?:(?:夸克|UC|百度|115)\s*网盘|(?:(?:夸克|UC|百度|115)\s*)?(?:网盘)?\s*#?\d+)$',
     caseSensitive: false,
   );
 

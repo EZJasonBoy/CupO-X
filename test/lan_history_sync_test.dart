@@ -89,6 +89,69 @@ void main() {
     expect(first.announcement['deviceId'], isNot(second.announcement['deviceId']));
   });
 
+  test('history snapshots stay current before writes finish and across LAN merges', () async {
+    final original = _item('a', now);
+    final write = a.upsertWatchHistory(original);
+    final firstRead = a.getWatchHistory();
+    expect(firstRead.single, same(original));
+    expect(firstRead.clear, throwsUnsupportedError);
+    await write;
+    expect(a.getWatchHistory(), same(firstRead));
+    await a.updateWatchProgress(
+      siteKey: 'demo', vodId: 'a', positionMs: 42, durationMs: 100,
+    );
+    expect(a.getWatchHistory().single.positionMs, 42);
+    final remote = _item('a', a.getWatchHistory().single.updatedAt + 1);
+    await a.mergeWatchHistory([_item('b', now), remote]);
+    expect(a.getWatchHistory().first, same(remote));
+    await a.mergeWatchHistory([], remoteTombstones: {remote.vodKey: remote.updatedAt});
+    expect(a.getWatchHistory().single.vodId, 'b');
+    await a.removeWatchHistory('demo::b');
+    expect(a.getWatchHistory(), isEmpty);
+    await a.upsertWatchHistory(_item('c', now));
+    await a.clearWatchHistory();
+    expect(a.getWatchHistory(), isEmpty);
+
+    await pa.setString('cupox.watch_history_json', jsonEncode([original, _item('d', now + 1)]));
+    final refreshed = a.getWatchHistory();
+    expect(refreshed.first.vodId, 'd');
+    expect(a.getWatchHistory(), same(refreshed));
+    expect(refreshed.clear, throwsUnsupportedError);
+    pa.values.remove('cupox.watch_history_json');
+    expect(a.getWatchHistory(), isEmpty);
+  });
+
+  test('favorite snapshots reflect sorted replacements, toggles and external writes', () async {
+    FavoriteItem item(String id, int time) => FavoriteItem(
+      siteKey: 'demo', siteName: 'Demo', vodId: id, vodKey: 'demo::$id',
+      title: id, addedAt: time,
+    );
+    final newest = item('a', 2);
+    final write = a.addFavorite(newest);
+    final snapshot = a.getFavorites();
+    expect(snapshot.single, same(newest));
+    expect(snapshot.clear, throwsUnsupportedError);
+    await write;
+    expect(a.getFavorites(), same(snapshot));
+    await a.addFavorite(item('b', 1));
+    expect(a.getFavorites().first.vodId, 'a');
+    await a.addFavorite(item('b', 3));
+    expect(a.getFavorites().map((e) => e.vodId), ['b', 'a']);
+    await a.removeFavorite('demo', 'b');
+    expect(a.getFavorites().single.vodId, 'a');
+    expect(await a.toggleFavorite(newest), isFalse);
+    expect(a.getFavorites(), isEmpty);
+    expect(await a.toggleFavorite(newest), isTrue);
+    expect(a.getFavorites().single, same(newest));
+    await pa.setString('cupox.favorites_json', jsonEncode([newest, item('c', 4)]));
+    final refreshed = a.getFavorites();
+    expect(refreshed.first.vodId, 'c');
+    expect(a.getFavorites(), same(refreshed));
+    expect(refreshed.clear, throwsUnsupportedError);
+    await pa.setString('cupox.favorites_json', '');
+    expect(a.getFavorites(), isEmpty);
+  });
+
   test(
     'real UDP discovery pulls episode 5, then debounced local progress pushes back',
     () async {

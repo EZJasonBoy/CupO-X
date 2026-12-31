@@ -264,8 +264,15 @@ class StorageService {
   // Watch History (max 200, keyed by siteKey::vodId)
   // ---------------------------------------------------------------------------
 
+  String? _watchHistoryCacheRaw;
+  List<WatchHistoryItem>? _watchHistoryCache;
+
   List<WatchHistoryItem> getWatchHistory() {
     final raw = _requirePrefs.getString(_kWatchHistoryJson);
+    final cached = _watchHistoryCache;
+    if (cached != null && identical(raw, _watchHistoryCacheRaw)) return cached;
+    _watchHistoryCacheRaw = raw;
+    _watchHistoryCache = const [];
     if (raw == null || raw.isEmpty) return const [];
     try {
       final decoded = jsonDecode(raw);
@@ -275,7 +282,7 @@ class StorageService {
           .map((e) => WatchHistoryItem.fromJson(Map<String, dynamic>.from(e)))
           .toList();
       items.sort(_newestFirst);
-      return items;
+      return _watchHistoryCache = List<WatchHistoryItem>.unmodifiable(items);
     } catch (_) {
       return const [];
     }
@@ -392,12 +399,19 @@ class StorageService {
         local.followedBy(incoming), deleted, removals, now);
     // Reconciliation keeps the original objects on ties. SharedPreferences
     // updates its memory cache synchronously, before either write is awaited.
-    final writes = [
-      if (!listEquals(local, merged.history))
-        _requirePrefs.setString(_kWatchHistoryJson, jsonEncode(merged.history)),
-      if (!mapEquals(deleted, merged.tombstones))
-        _requirePrefs.setString(_kWatchHistoryTombstonesJson, jsonEncode(merged.tombstones)),
-    ];
+    final writes = <Future<bool>>[];
+    if (!listEquals(local, merged.history)) {
+      final encoded = jsonEncode(merged.history);
+      writes.add(_requirePrefs.setString(_kWatchHistoryJson, encoded));
+      _watchHistoryCacheRaw = encoded;
+      _watchHistoryCache = List<WatchHistoryItem>.unmodifiable(merged.history);
+    }
+    if (!mapEquals(deleted, merged.tombstones)) {
+      writes.add(_requirePrefs.setString(
+        _kWatchHistoryTombstonesJson,
+        jsonEncode(merged.tombstones),
+      ));
+    }
     if (writes.isEmpty) return false;
     await Future.wait(writes);
     watchHistoryRevision.value++;
@@ -455,8 +469,15 @@ class StorageService {
   // Favorites
   // ---------------------------------------------------------------------------
 
+  String? _favoritesCacheRaw;
+  List<FavoriteItem>? _favoritesCache;
+
   List<FavoriteItem> getFavorites() {
     final raw = _requirePrefs.getString(_kFavoritesJson);
+    final cached = _favoritesCache;
+    if (cached != null && identical(raw, _favoritesCacheRaw)) return cached;
+    _favoritesCacheRaw = raw;
+    _favoritesCache = const [];
     if (raw == null || raw.isEmpty) return const [];
     try {
       final decoded = jsonDecode(raw);
@@ -466,7 +487,7 @@ class StorageService {
           .map((e) => FavoriteItem.fromJson(Map<String, dynamic>.from(e)))
           .toList();
       list.sort((a, b) => b.addedAt.compareTo(a.addedAt));
-      return list;
+      return _favoritesCache = List<FavoriteItem>.unmodifiable(list);
     } catch (_) {
       return const [];
     }
@@ -486,11 +507,9 @@ class StorageService {
             e.vodKey == item.vodKey ||
             (e.siteKey == item.siteKey && e.vodId == item.vodId),
       );
-    list.insert(0, item);
-    await _requirePrefs.setString(
-      _kFavoritesJson,
-      jsonEncode(list.map((e) => e.toJson()).toList()),
-    );
+    final index = list.indexWhere((entry) => entry.addedAt <= item.addedAt);
+    list.insert(index < 0 ? list.length : index, item);
+    await _saveFavorites(list);
   }
 
   Future<void> removeFavorite(String siteKey, String vodId) async {
@@ -499,10 +518,15 @@ class StorageService {
       ..removeWhere(
         (e) => e.vodKey == key || (e.siteKey == siteKey && e.vodId == vodId),
       );
-    await _requirePrefs.setString(
-      _kFavoritesJson,
-      jsonEncode(list.map((e) => e.toJson()).toList()),
-    );
+    await _saveFavorites(list);
+  }
+
+  Future<void> _saveFavorites(List<FavoriteItem> list) async {
+    final encoded = jsonEncode(list);
+    final write = _requirePrefs.setString(_kFavoritesJson, encoded);
+    _favoritesCacheRaw = encoded;
+    _favoritesCache = List<FavoriteItem>.unmodifiable(list);
+    await write;
   }
 
   Future<bool> toggleFavorite(FavoriteItem item) async {

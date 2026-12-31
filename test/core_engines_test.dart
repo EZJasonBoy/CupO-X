@@ -1846,6 +1846,55 @@ CCTV-1,https://live.example.net/c1_a.m3u8
   });
 
   group('DohResolver & PanSiteEngine EdgeOne/Fake-IP bypass', () {
+    test('compatibility UA uses the standard WebKit spelling', () {
+      expect(DohResolver.compatUserAgent, contains('AppleWebKit/537.36'));
+      expect(DohResolver.compatUserAgent, isNot(contains('AppleWebKlt')));
+      expect(DohResolver.compatUserAgent, isNot(DohResolver.defaultUserAgent));
+    });
+
+    test('SNI cache preserves hot clients and force-closes the LRU adapter', () {
+      final resolver = DohResolver();
+      Dio client(int i) => resolver.debugSniIpDio('edge$i.invalid', '192.0.2.1');
+      final hot = client(0);
+      final adapter = _MockDohAdapter((_) => throw StateError('offline'));
+      final cold = client(1)..httpClientAdapter = adapter;
+      for (var i = 2; i < 32; i++) {
+        client(i);
+      }
+      expect(client(0), same(hot));
+      expect(adapter.closedWithForce, isNull);
+      client(32);
+      expect(adapter.closedWithForce, isTrue);
+      expect(client(0), same(hot));
+      expect(client(1), isNot(same(cold)));
+    });
+
+    test('all four host caches evict old keys and clear expired edge cooldowns', () async {
+      var now = DateTime.utc(2026);
+      const ips = ['1.1.1.1', '8.8.8.8'];
+      final resolver = DohResolver(
+        clock: () => now,
+        dohDio: Dio()..httpClientAdapter = _MockDohAdapter((_) async =>
+            ResponseBody.fromString('{"Answer":[{"type":1,"data":"1.1.1.1"}]}', 200)),
+        directDio: Dio()..httpClientAdapter = _MockDohAdapter((_) async =>
+            ResponseBody.fromString('ok', 200)),
+      );
+      for (var i = 0; i <= 128; i++) {
+        final host = 'edge$i.invalid';
+        await resolver.getTextWithBypass('http://$host/', forceBypass: true);
+        resolver.nextRoundRobinIps(host, ips);
+        resolver.debugMarkEdgeUnhealthy(host, ips.first);
+      }
+      for (final keys in resolver.debugHostCacheKeys) {
+        expect(keys, hasLength(128));
+        expect(keys.first.split('|').first, 'edge1.invalid');
+        expect(keys.last.split('|').first, 'edge128.invalid');
+      }
+      now = now.add(DohResolver.edgeFailCooldown);
+      resolver.nextRoundRobinIps('edge128.invalid', ips);
+      expect(resolver.debugHostCacheKeys.last, hasLength(127));
+    });
+
     test('detects Clash Fake-IP 198.18.0.0/15, public IPv4, DoH JSON, and WAF blocks', () {
       expect(DohResolver.isFakeIp('198.18.0.1'), isTrue);
       expect(DohResolver.isFakeIp('198.19.255.254'), isTrue);
@@ -1932,7 +1981,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
           if (url.startsWith('http://43.174.241.53/')) {
             expect(options.headers['Host'], 'pan-demo.example.com');
             final ua = (options.headers['User-Agent'] ?? '').toString();
-            if (!ua.contains('AppleWebKlt')) {
+            if (ua != DohResolver.compatUserAgent) {
               return ResponseBody.fromString(
                 '<html>TencentEdgeOne 567</html>',
                 567,
@@ -1978,7 +2027,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
         ..httpClientAdapter = _MockDohAdapter((options) async {
           final ua = (options.headers['User-Agent'] ?? '').toString();
           directUaHistory.add(ua);
-          if (!ua.contains('AppleWebKlt')) {
+          if (ua != DohResolver.compatUserAgent) {
             return ResponseBody.fromString('<html>567</html>', 567);
           }
           return ResponseBody.fromString('<html>direct-ok</html>', 200);
@@ -1999,7 +2048,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       );
       expect(directDohCalls, 0);
       expect(directUaHistory, hasLength(2));
-      expect(directUaHistory.last, contains('AppleWebKlt'));
+      expect(directUaHistory.last, DohResolver.compatUserAgent);
     });
 
     test('PanSiteEngine + DohResolver search recovers from plain 404 on drifted Wi-Fi DNS and Fake-IP for 童话继姐妹', () async {
@@ -2037,14 +2086,14 @@ CCTV-1,https://live.example.net/c1_a.m3u8
             if (url.startsWith('http://pan-demo.example.com/')) {
               return ResponseBody.fromString('<html>404 Not Found</html>', 404);
             }
-            // DoH IP #1 returns 502, IP #2 succeeds with AppleWebKlt UA!
+            // DoH IP #1 returns 502, IP #2 succeeds with the compatibility UA.
             if (url.startsWith('http://43.174.241.10/')) {
               return ResponseBody.fromString('Bad Gateway', 502);
             }
             if (url.startsWith('http://43.174.241.53/')) {
               expect(
                 (options.headers['User-Agent'] ?? '').toString(),
-                contains('AppleWebKlt'),
+                DohResolver.compatUserAgent,
               );
               return ResponseBody.fromString(
                 sampleResultHtml,
@@ -6617,8 +6666,10 @@ class _MockDohAdapter implements HttpClientAdapter {
   ) =>
       handler(options);
 
+  bool? closedWithForce;
+
   @override
-  void close({bool force = false}) {}
+  void close({bool force = false}) => closedWithForce = force;
 }
 
 class _DirectLoopbackHttpOverrides extends HttpOverrides {}

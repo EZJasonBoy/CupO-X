@@ -148,44 +148,55 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _loadAsyncStatuses() async {
     final storage = widget.sourceManager.storage;
     if (storage.cloud115Cookie.isNotEmpty) unawaited(_checkCloud115());
+    await Future.wait([
+      _loadMetaCacheCount(),
+      _checkQuark(),
+      _checkUc(),
+      _checkBaidu(),
+    ]);
+  }
+
+  Future<void> _loadMetaCacheCount() async {
     final count = await widget.sourceManager.mediaMetaService.getDiskCacheCount();
-    if (!mounted) return;
-    setState(() => _metaCacheCount = count);
+    if (mounted) setState(() => _metaCacheCount = count);
+  }
 
-    if (storage.quarkCookie.trim().isNotEmpty) {
-      if (!mounted) return;
-      setState(() => _checkingQuark = true);
-      final info = await widget.sourceManager.panResolver.quark
-          .verifyCookie(storage.quarkCookie);
-      if (!mounted) return;
-      setState(() {
-        _quarkAccount = info;
-        _checkingQuark = false;
-      });
+  Future<void> _checkQuark() async {
+    final storage = widget.sourceManager.storage;
+    final cookie = storage.quarkCookie;
+    if (cookie.trim().isEmpty) return;
+    setState(() => _checkingQuark = true);
+    try {
+      final info = await widget.sourceManager.panResolver.quark.verifyCookie(cookie);
+      if (mounted && storage.quarkCookie == cookie) _quarkAccount = info;
+    } finally {
+      if (mounted) setState(() => _checkingQuark = false);
     }
+  }
 
-    if (storage.ucCookie.trim().isNotEmpty) {
-      if (!mounted) return;
-      setState(() => _checkingUc = true);
-      final info = await widget.sourceManager.panResolver.uc
-          .verifyCookie(storage.ucCookie);
-      if (!mounted) return;
-      setState(() {
-        _ucAccount = info;
-        _checkingUc = false;
-      });
+  Future<void> _checkUc() async {
+    final storage = widget.sourceManager.storage;
+    final cookie = storage.ucCookie;
+    if (cookie.trim().isEmpty) return;
+    setState(() => _checkingUc = true);
+    try {
+      final info = await widget.sourceManager.panResolver.uc.verifyCookie(cookie);
+      if (mounted && storage.ucCookie == cookie) _ucAccount = info;
+    } finally {
+      if (mounted) setState(() => _checkingUc = false);
     }
+  }
 
-    if (storage.baiduCookie.trim().isNotEmpty) {
-      if (!mounted) return;
-      setState(() => _checkingBaidu = true);
-      final info = await widget.sourceManager.panResolver.baidu
-          .verifyCookie(storage.baiduCookie);
-      if (!mounted) return;
-      setState(() {
-        _baiduAccount = info;
-        _checkingBaidu = false;
-      });
+  Future<void> _checkBaidu() async {
+    final storage = widget.sourceManager.storage;
+    final cookie = storage.baiduCookie;
+    if (cookie.trim().isEmpty) return;
+    setState(() => _checkingBaidu = true);
+    try {
+      final info = await widget.sourceManager.panResolver.baidu.verifyCookie(cookie);
+      if (mounted && storage.baiduCookie == cookie) _baiduAccount = info;
+    } finally {
+      if (mounted) setState(() => _checkingBaidu = false);
     }
   }
 
@@ -317,9 +328,12 @@ class _SettingsPageState extends State<SettingsPage> {
           _tmdbController.text = storage.tmdbToken;
         } else if (payload.type == LanPushType.cloud115Cookie) {
           unawaited(_checkCloud115());
-        } else if (payload.type == LanPushType.quarkCookie ||
-            payload.type == LanPushType.ucCookie) {
-          unawaited(_loadAsyncStatuses());
+        } else if (payload.type == LanPushType.quarkCookie) {
+          unawaited(_checkQuark());
+        } else if (payload.type == LanPushType.ucCookie) {
+          unawaited(_checkUc());
+        } else if (payload.type == LanPushType.baiduCookie) {
+          unawaited(_checkBaidu());
         }
         setState(() {});
         _toast('扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');

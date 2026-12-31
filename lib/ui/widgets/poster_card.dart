@@ -198,10 +198,7 @@ class _PosterCardState extends State<PosterCard> {
         if (custom == KeyEventResult.handled) {
           return KeyEventResult.handled;
         }
-        if (event is KeyDownEvent &&
-            (event.logicalKey == LogicalKeyboardKey.select ||
-                event.logicalKey == LogicalKeyboardKey.enter ||
-                event.logicalKey == LogicalKeyboardKey.gameButtonA)) {
+        if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
           widget.onTap?.call();
           return KeyEventResult.handled;
         }

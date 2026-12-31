@@ -122,6 +122,13 @@ class PlayerPage extends StatefulWidget {
   }
 
   @visibleForTesting
+  static void debugStartProxyTelemetry(State<PlayerPage> state, String? token) {
+    final session = state as _PlayerPageState;
+    session._activeProxyToken = token;
+    session._startProxyTelemetry();
+  }
+
+  @visibleForTesting
   static void debugProxyBuffering(State<PlayerPage> state, double speedBps) {
     final session = state as _PlayerPageState;
     session._isBuffering = true;
@@ -527,6 +534,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _startProxyTelemetry() {
+    _statsTimer?.cancel();
+    _statsTimer = null;
     if (_activeProxyToken?.isNotEmpty != true) return;
     _statsTimer = Timer.periodic(
       const Duration(milliseconds: 500),
@@ -1216,7 +1225,7 @@ class _PlayerPageState extends State<PlayerPage> {
         '[PlayerPage] Auto-cleared mpv stream error after playback '
         'advanced to ${pos.inMilliseconds}ms: ${CrashBlackBox.sanitize(_errorMessage)}',
       );
-      setState(() => _errorMessage = '');
+      setState(() => _setErrorMessage(''));
     }
     _publishProgress();
   }
@@ -1377,7 +1386,7 @@ class _PlayerPageState extends State<PlayerPage> {
           return;
         }
         setState(() {
-          _errorMessage = '播放异常：${CrashBlackBox.sanitize(err)}';
+          _setErrorMessage('播放异常：${CrashBlackBox.sanitize(err)}');
           _streamErrorSelfHeal.recordStreamError(_position);
           _showOsd = true;
         });
@@ -1900,7 +1909,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       setState(() {
         _liveLineIndex = nextIdx;
-        _errorMessage = '';
+        _setErrorMessage('');
       });
       _showHudHint('线路 ${currentIdx + 1} 失败，自动切换备用源 ${nextIdx + 1}...');
       unawaited(_loadCurrentLiveChannel(isAutoFailover: true));
@@ -2032,7 +2041,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
-      _errorMessage = '';
+      _setErrorMessage('');
       _pendingSeekMs = targetPosMs;
     });
     _showHudHint('直链已失效，正在无感刷新续播...');
@@ -2064,7 +2073,7 @@ class _PlayerPageState extends State<PlayerPage> {
       setState(() {
         _isResolving = false;
         _needsCloudAuth = true;
-        _errorMessage = e.message;
+        _setErrorMessage(e.message);
         _showOsd = true;
       });
     } catch (e) {
@@ -2072,7 +2081,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_tryAutoSwitchNextVodRoute(keepPosMs: targetPosMs)) return;
       setState(() {
         _isResolving = false;
-        _errorMessage = PanResolver.formatErrorMessage(e, providerName: '视频源');
+        _setErrorMessage(PanResolver.formatErrorMessage(e, providerName: '视频源'));
         _showOsd = true;
       });
     } finally {
@@ -2688,6 +2697,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     setState(() {
       _castDevice = null;
+      _syncErrorFocusTransition();
       _castBusy = false;
       _isResolving = false;
       _playing.value = false;
@@ -2856,7 +2866,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
-        _errorMessage = '当前线路暂无可播放剧集';
+        _setErrorMessage('当前线路暂无可播放剧集');
       });
       return;
     }
@@ -2864,7 +2874,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
-      _errorMessage = '';
+      _setErrorMessage('');
       _needsCloudAuth = false;
       _variants = const [];
       _selectedVariantIndex = 0;
@@ -2935,7 +2945,7 @@ class _PlayerPageState extends State<PlayerPage> {
       setState(() {
         _isResolving = false;
         _needsCloudAuth = true;
-        _errorMessage = e.message;
+        _setErrorMessage(e.message);
         _showOsd = true;
       });
     } catch (e) {
@@ -2951,10 +2961,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
-        _errorMessage = PanResolver.formatErrorMessage(
+        _setErrorMessage(PanResolver.formatErrorMessage(
           e,
           providerName: providerLabel,
-        );
+        ));
         _showOsd = true;
       });
     }
@@ -3007,7 +3017,7 @@ class _PlayerPageState extends State<PlayerPage> {
     setState(() {
       _selectedVariantIndex = index;
       _isResolving = true;
-      _errorMessage = '';
+      _setErrorMessage('');
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
       _publishProgress();
@@ -3123,7 +3133,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) return;
         setState(() {
           _isResolving = false;
-          _errorMessage = PanResolver.formatErrorMessage(e, providerName: '视频源');
+          _setErrorMessage(PanResolver.formatErrorMessage(e, providerName: '视频源'));
           _showOsd = true;
         });
         return;
@@ -3379,7 +3389,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
-        _errorMessage = '该频道暂无可用直播线路';
+        _setErrorMessage('该频道暂无可用直播线路');
       });
       return;
     }
@@ -3408,7 +3418,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
-      _errorMessage = '';
+      _setErrorMessage('');
       _resolvingHint = '正在连接 ${ch.name}（线路 ${lineIdx + 1}）...';
       _qualityLabel = '直播 · 线路${lineIdx + 1}';
     });
@@ -3457,7 +3467,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
-        _errorMessage = '直播流连接失败：$e';
+        _setErrorMessage('直播流连接失败：$e');
         _showOsd = true;
       });
     }
@@ -3473,7 +3483,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _streamErrorSelfHeal.clear();
     setState(() {
       _liveLineIndex = nextIdx;
-      _errorMessage = '';
+      _setErrorMessage('');
     });
     _showHudHint('切换线路 ${nextIdx + 1}');
     unawaited(_loadCurrentLiveChannel());
@@ -3493,7 +3503,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
       _liveLineIndex = 0;
-      _errorMessage = '';
+      _setErrorMessage('');
     });
     _showHudHint(next.hudLabel);
     unawaited(_loadCurrentLiveChannel());
@@ -3742,7 +3752,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
       _liveLineIndex = 0;
-      _errorMessage = '';
+      _setErrorMessage('');
     });
     _showHudHint(next.hudLabel);
     if (immediate) {
@@ -3785,6 +3795,11 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_showOsd) _scheduleOsdAutoHide();
       }
     });
+  }
+
+  void _setErrorMessage(String message) {
+    _errorMessage = message;
+    if (_castDevice == null) _syncErrorFocusTransition();
   }
 
   void _syncErrorFocusTransition() {
@@ -4867,7 +4882,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                 _streamErrorSelfHeal.clear();
                                 setState(() {
                                   _liveLineIndex = i;
-                                  _errorMessage = '';
+                                  _setErrorMessage('');
                                 });
                                 _loadCurrentLiveChannel();
                               },
@@ -4898,7 +4913,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                 _liveGroupIndex = activeGroupIdx;
                                 _liveChannelIndex = idx;
                                 _liveLineIndex = 0;
-                                _errorMessage = '';
+                                _setErrorMessage('');
                               });
                               _loadCurrentLiveChannel();
                             },
@@ -4997,7 +5012,6 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   Widget build(BuildContext context) {
     final cast = _castDevice;
-    if (cast == null) _syncErrorFocusTransition();
     final interceptRelay = cast != null && _castMode.requiresForeground;
     final screenW = MediaQuery.sizeOf(context).width;
     final errorVisible = _errorMessage.isNotEmpty;

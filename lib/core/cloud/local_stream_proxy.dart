@@ -96,6 +96,7 @@ class DetectedMediaContainer {
 /// - Strict sliding-window memory ceiling (<= 24 MB, max 10 buffered chunks).
 class LocalStreamProxy {
   LocalStreamProxy({
+    this.allowAdaptiveBoost,
     int? firstChunkSize,
     int? chunkSize,
     int? maxConcurrency,
@@ -300,6 +301,16 @@ class LocalStreamProxy {
 
   final bool _isDesktop;
   final DateTime Function() _clock;
+
+  /// True allows device defaults to adapt to non-VIP and slow streams.
+  /// False disables boosting. When omitted, custom settings stay pinned.
+  final bool? allowAdaptiveBoost;
+  bool get _allowFirstChunkResize => allowAdaptiveBoost ?? !hasCustomFirstChunkSize;
+  bool get _allowChunkResize => allowAdaptiveBoost ?? !hasCustomChunkSize;
+  bool get _allowConcurrencyBoost => allowAdaptiveBoost ?? !hasCustomMaxConcurrency;
+  bool get _allowWindowBoost => allowAdaptiveBoost ?? !hasCustomMaxBufferedChunks;
+  bool get _allowHedgeRelax => allowAdaptiveBoost ?? !hasCustomHedgeConfig;
+
   final bool hasCustomFirstChunkSize;
   final bool hasCustomChunkSize;
   final bool hasCustomMaxConcurrency;
@@ -1037,7 +1048,7 @@ class LocalStreamProxy {
   /// alternates for multi-mirror striped concurrency) or HLS playlist and its
   /// required HTTP headers.
   ///
-  /// When [isVip] is `false`, activates the non-VIP high-concurrency small-chunk
+  /// Unless [allowAdaptiveBoost] is false, non-VIP streams use the small-chunk
   /// sprint tier (`256 KB` first chunk + `512 KB` pieces + `24`/`16` parallel
   /// workers + `45 KB/s` stall-only hedge threshold) to overcome per-connection
   /// `100–200 KB/s` free-tier throttling.
@@ -1094,7 +1105,8 @@ class LocalStreamProxy {
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
     final is115 = isCloud115Stream(upstreamUrl, headers);
-    final startNonVipBoost = !is115 && isVip == false && !isPlaylistUrl(upstreamUrl);
+    final startNonVipBoost = allowAdaptiveBoost != false &&
+        !is115 && isVip == false && !isPlaylistUrl(upstreamUrl);
     final isQuarkOrUc = isQuarkOrUcStream(upstreamUrl, headers);
 
     // Strip redundant `Origin` header on Quark/UC CDN requests to stay aligned
@@ -1127,19 +1139,19 @@ class LocalStreamProxy {
         ? max(maxBufferedChunks, _defaultQuarkNonVipMaxBufferedChunks)
         : max(maxBufferedChunks, defaultNonVipMaxBufferedChunks);
 
-    final streamFirstChunk = (startNonVipBoost && !hasCustomFirstChunkSize)
+    final streamFirstChunk = (startNonVipBoost && _allowFirstChunkResize)
         ? nonVipFirstChunk
         : firstChunkSize;
-    final streamChunkSize = (startNonVipBoost && !hasCustomChunkSize)
+    final streamChunkSize = (startNonVipBoost && _allowChunkResize)
         ? nonVipPieceChunk
         : chunkSize;
-    final streamWindowChunks = (startNonVipBoost && !hasCustomMaxBufferedChunks)
+    final streamWindowChunks = (startNonVipBoost && _allowWindowBoost)
         ? nonVipWindowChunks
         : maxBufferedChunks;
-    final streamHedgeDelay = (startNonVipBoost && !hasCustomHedgeConfig)
+    final streamHedgeDelay = (startNonVipBoost && _allowHedgeRelax)
         ? defaultNonVipHedgeDelay
         : hedgeDelay;
-    final streamHedgeMinBps = (startNonVipBoost && !hasCustomHedgeConfig)
+    final streamHedgeMinBps = (startNonVipBoost && _allowHedgeRelax)
         ? defaultNonVipHedgeMinBytesPerSecond
         : hedgeMinBytesPerSecond;
 
@@ -3378,13 +3390,13 @@ class _SpeedSample {
 
 class _RollingSpeedMeter {
   static const int _windowMs = 3000;
-  final List<_SpeedSample> _samples = [];
+  final _samples = ListQueue<_SpeedSample>();
   int _windowBytes = 0;
 
   void record(int bytes) {
     if (bytes <= 0) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    _samples.add(_SpeedSample(now, bytes));
+    _samples.addLast(_SpeedSample(now, bytes));
     _windowBytes += bytes;
     _prune(now);
   }
@@ -3400,7 +3412,7 @@ class _RollingSpeedMeter {
   void _prune(int now) {
     final cutoff = now - _windowMs;
     while (_samples.isNotEmpty && _samples.first.timestampMs < cutoff) {
-      _windowBytes -= _samples.removeAt(0).bytes;
+      _windowBytes -= _samples.removeFirst().bytes;
     }
     if (_windowBytes < 0) _windowBytes = 0;
   }
@@ -4354,7 +4366,8 @@ class _RangeSession {
       entry.streamConcurrencyCap,
       max(1, entry.effectiveConcurrency),
     );
-    final windowChunks = proxy.hasCustomMaxBufferedChunks
+    final windowChunks = !proxy._allowWindowBoost ||
+            (proxy.hasCustomMaxBufferedChunks && !entry.isNonVipBoost)
         ? entry.effectiveMaxBufferedChunks
         : max(entry.effectiveMaxBufferedChunks, allowedConcurrency + 4);
 
@@ -4504,6 +4517,7 @@ class _RangeSession {
     // chunk 0 measures < 500 KB/s per connection, automatically switch
     // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
     if (index == 0 &&
+        proxy.allowAdaptiveBoost != false &&
         !entry.isCloud115 &&
         entry.isVipAccount == null &&
         !entry.isNonVipBoost &&
@@ -4512,10 +4526,10 @@ class _RangeSession {
       final singleConnBps = data.length * 1000.0 / elapsedMs;
       if (singleConnBps < LocalStreamProxy.adaptiveSlowSingleConnThresholdBps) {
         entry.activateNonVipBoost(
-          allowChunkResize: !proxy.hasCustomChunkSize,
-          allowConcurrencyBoost: !proxy.hasCustomMaxConcurrency,
-          allowWindowBoost: !proxy.hasCustomMaxBufferedChunks,
-          allowHedgeRelax: !proxy.hasCustomHedgeConfig,
+          allowChunkResize: proxy._allowChunkResize,
+          allowConcurrencyBoost: proxy._allowConcurrencyBoost,
+          allowWindowBoost: proxy._allowWindowBoost,
+          allowHedgeRelax: proxy._allowHedgeRelax,
         );
       }
     }

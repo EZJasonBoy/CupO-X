@@ -175,6 +175,15 @@ void main() {
         isTrue,
       );
 
+      // Unrelated rebuilds must not take focus back from the retry button.
+      final retryFocus = FocusManager.instance.primaryFocus;
+      for (var i = 0; i < 3; i++) {
+        tester.element(find.byType(PlayerPage)).markNeedsBuild();
+        await tester.pump();
+        expect(FocusManager.instance.primaryFocus, same(retryFocus));
+      }
+      expect(route1Attempts, 1);
+
       // Press TV Select on "重试" -> triggers real retry resolve
       await _sendRemoteKey(tester, LogicalKeyboardKey.select);
       await tester.pump(const Duration(milliseconds: 200));

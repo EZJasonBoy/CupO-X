@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'darwin_bound_http.dart';
 import 'json_comment_stripper.dart';
@@ -143,11 +144,13 @@ class DohResolver {
       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
   static const String compatUserAgent =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKlt/537.36 '
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
   static const Duration cacheTtl = Duration(minutes: 10);
   static const Duration edgeFailCooldown = Duration(seconds: 15);
+  static const int maxHostCacheEntries = 128;
+  static const int maxSniIpDioEntries = 32;
   static const int maxIpsToTry = 4;
   static const int maxPass1PhysicalBindIps = 2;
   static const Duration pass1PhysicalBindBudget = Duration(seconds: 5);
@@ -254,6 +257,27 @@ class DohResolver {
   final Map<String, Dio> _sniIpDios = {};
   List<PhysicalInterfaceInfo>? _cachedPhysicalIfaces;
   DateTime? _physicalIfacesExpiresAt;
+
+  static void _putBounded<V>(Map<String, V> map, String key, V value) {
+    map.remove(key);
+    if (map.length >= maxHostCacheEntries) map.remove(map.keys.first);
+    map[key] = value;
+  }
+
+  @visibleForTesting
+  List<Iterable<String>> get debugHostCacheKeys => [
+    _ipCache.keys,
+    _workingProfiles.keys,
+    _edgeRrCursors.keys,
+    _unhealthyEdgeUntilMs.keys,
+  ];
+
+  @visibleForTesting
+  void debugMarkEdgeUnhealthy(String host, String ip) =>
+      _markEdgeIpUnhealthy(host, ip);
+
+  @visibleForTesting
+  Dio debugSniIpDio(String host, String ip) => _getSniIpDio(host: host, ip: ip);
 
   static Dio _createSystemDio() {
     return Dio(
@@ -387,10 +411,14 @@ class DohResolver {
     InternetAddress? sourceAddress,
   }) {
     final key = '${host.toLowerCase()}|$ip|${sourceAddress?.address ?? ""}';
-    final existing = _sniIpDios[key];
-    if (existing != null) return existing;
-    if (_sniIpDios.length >= 32) {
-      _sniIpDios.remove(_sniIpDios.keys.first);
+    final existing = _sniIpDios.remove(key);
+    if (existing != null) {
+      _sniIpDios[key] = existing;
+      return existing;
+    }
+    if (_sniIpDios.length >= maxSniIpDioEntries) {
+      final evicted = _sniIpDios.remove(_sniIpDios.keys.first);
+      evicted?.close(force: true);
     }
     final created = createSniIpDio(
       host: host,
@@ -933,6 +961,7 @@ class DohResolver {
     final now = _clock();
     final cached = _ipCache[key];
     if (!forceRefresh && cached != null && now.isBefore(cached.expiresAt)) {
+      _putBounded(_ipCache, key, cached);
       return _rotatedIps(cached);
     }
 
@@ -969,10 +998,10 @@ class DohResolver {
     }
 
     if (ips.isNotEmpty) {
-      _ipCache[key] = _DohCacheEntry(
+      _putBounded(_ipCache, key, _DohCacheEntry(
         ips: ips,
         expiresAt: _clock().add(cacheTtl),
-      );
+      ));
     }
     return ips;
   }
@@ -1022,17 +1051,19 @@ class DohResolver {
     final healthy = <String>[];
     final cooledDown = <String>[];
     for (final ip in ips) {
-      final until = _unhealthyEdgeUntilMs['$key|$ip'] ?? 0;
+      final edge = '$key|$ip';
+      final until = _unhealthyEdgeUntilMs[edge] ?? 0;
       if (until > nowMs) {
         cooledDown.add(ip);
       } else {
+        if (until > 0) _unhealthyEdgeUntilMs.remove(edge);
         healthy.add(ip);
       }
     }
     final active = healthy.isNotEmpty ? healthy : ips;
     final current = _edgeRrCursors[key] ?? 0;
     final start = current % active.length;
-    _edgeRrCursors[key] = (current + 1) & 0x3FFFFFFF;
+    _putBounded(_edgeRrCursors, key, (current + 1) & 0x3FFFFFFF);
     return [
       for (var i = 0; i < active.length; i++)
         active[(start + i) % active.length],
@@ -1042,7 +1073,7 @@ class DohResolver {
 
   void _markEdgeIpUnhealthy(String hostKey, String ip) {
     final until = _clock().millisecondsSinceEpoch + edgeFailCooldown.inMilliseconds;
-    _unhealthyEdgeUntilMs['$hostKey|$ip'] = until;
+    _putBounded(_unhealthyEdgeUntilMs, '$hostKey|$ip', until);
   }
 
   void _clearEdgeIpUnhealthy(String hostKey, String ip) {
@@ -1129,6 +1160,7 @@ class DohResolver {
     // 1. Fast path: reuse verified working profile (system proxy, Layer 2 IP+SNI, or Layer 3 IP_BOUND_IF).
     final cachedProfile = _workingProfiles[hostKey];
     if (cachedProfile != null && now.isBefore(cachedProfile.expiresAt)) {
+      _putBounded(_workingProfiles, hostKey, cachedProfile);
       try {
         final ua = callerHeaders['User-Agent'] ?? cachedProfile.userAgent;
         if (cachedProfile.useSystemProxy) {
@@ -1242,12 +1274,12 @@ class DohResolver {
           headers: {...callerHeaders, 'User-Agent': ua},
           receiveTimeout: receiveTimeout ?? const Duration(seconds: 5),
         );
-        _workingProfiles[hostKey] = _WorkingBypassProfile(
+        _putBounded(_workingProfiles, hostKey, _WorkingBypassProfile(
           ip: '',
           userAgent: ua,
           useSystemProxy: true,
           expiresAt: _clock().add(cacheTtl),
-        );
+        ));
         return res;
       } on DohRouteNotFoundException {
         rethrow;
@@ -1316,12 +1348,12 @@ class DohResolver {
               sourceAddress: sourceAddr,
               receiveTimeout: receiveTimeout,
             );
-            _workingProfiles[hostKey] = _WorkingBypassProfile(
+            _putBounded(_workingProfiles, hostKey, _WorkingBypassProfile(
               ip: ip,
               userAgent: ua,
               sourceAddress: sourceAddr,
               expiresAt: _clock().add(cacheTtl),
-            );
+            ));
             return res;
           } on DohRouteNotFoundException {
             rethrow;
@@ -1346,11 +1378,11 @@ class DohResolver {
             responseType: responseType,
             receiveTimeout: receiveTimeout,
           );
-          _workingProfiles[hostKey] = _WorkingBypassProfile(
+          _putBounded(_workingProfiles, hostKey, _WorkingBypassProfile(
             ip: ip,
             userAgent: ua,
             expiresAt: _clock().add(cacheTtl),
-          );
+          ));
           return res;
         } on DohRouteNotFoundException {
           rethrow;
@@ -1384,13 +1416,13 @@ class DohResolver {
                 responseType: responseType,
                 receiveTimeout: receiveTimeout,
               );
-              _workingProfiles[hostKey] = _WorkingBypassProfile(
+              _putBounded(_workingProfiles, hostKey, _WorkingBypassProfile(
                 ip: ip,
                 userAgent: ua,
                 useDarwinBoundIf: true,
                 boundInterfaceName: ifaceName,
                 expiresAt: _clock().add(cacheTtl),
-              );
+              ));
               return res;
             } on DohRouteNotFoundException {
               rethrow;

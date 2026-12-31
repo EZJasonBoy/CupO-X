@@ -112,6 +112,117 @@ void main() {
     }
   });
 
+  test('device caps apply until a known non-VIP or measured slow stream boosts',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+    const size = 128 * 1024;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      final range = request.headers.value(HttpHeaders.rangeHeader)!;
+      final end = int.parse(range.split('-').last).clamp(0, size - 1);
+      final response = request.response;
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.set('Content-Type', 'video/mp4');
+      response.headers.set('Content-Range', 'bytes 0-$end/$size');
+      response.contentLength = end + 1;
+      if (end + 1 == size) {
+        await Future<void>.delayed(const Duration(milliseconds: 360));
+      }
+      response.add(Uint8List(end + 1));
+      await response.close();
+    });
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    for (final (desktop, ramMb, enabled, expected) in [
+      (false, 2048, true, (2 * mb, 6, 12)),
+      (false, 4096, true, (2 * mb, 8, 16)),
+      (true, 8192, true, (4 * mb, 8, 24)),
+      (true, 8192, false, (4 * mb, 8, 24)),
+    ]) {
+      final profile = CupoDeviceProfile.recommendedProxyMemoryProfile(
+        isDesktop: desktop,
+        isAndroid: !desktop,
+        isAndroidTv: !desktop,
+        isLowRamDevice: ramMb == 2048,
+        totalRamMb: ramMb,
+      );
+      final proxy = enabled
+          ? LocalStreamProxy(
+              isDesktopOverride: desktop,
+              clock: () => DateTime(2026, 12, 1, 12),
+              maxMemoryBytes: profile.maxMemoryBytes,
+              chunkSize: profile.chunkSize,
+              maxConcurrency: profile.maxConcurrency,
+              maxBufferedChunks: profile.maxBufferedChunks,
+              nonVipConcurrency: profile.nonVipConcurrency,
+              quarkNonVipConcurrency: profile.quarkNonVipConcurrency,
+              quarkNonVipPeakConcurrency: profile.quarkNonVipPeakConcurrency,
+              allowAdaptiveBoost: true,
+            )
+          : LocalStreamProxy(isDesktopOverride: desktop, allowAdaptiveBoost: false);
+      addTearDown(proxy.dispose);
+      Future<Uri> register(bool? vip, {bool quark = false}) => proxy.registerStream(
+        upstreamUrl: 'http://127.0.0.1:${server.port}/movie.mp4',
+        headers: {if (quark) 'Referer': 'https://pan.quark.cn/'},
+        isVip: vip,
+      );
+      ProxyStreamStats stats(Uri url) =>
+          proxy.getStats(LocalStreamProxy.tokenFromUrl(url.toString()));
+      void expectBase(ProxyStreamStats value) {
+        expect(value.isNonVipBoost, isFalse);
+        expect(
+          (value.chunkSize, value.maxConcurrency, value.maxBufferedChunks),
+          expected,
+        );
+      }
+
+      expectBase(stats(await register(true)));
+      final known = stats(await register(false));
+      final slow = await register(null, quark: true);
+      expectBase(stats(slow));
+      final req = await client.getUrl(slow);
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final res = await req.close();
+      expect(res.statusCode, HttpStatus.partialContent);
+      expect(await res.fold<int>(0, (n, data) => n + data.length), size);
+      final measured = stats(slow);
+      if (enabled) {
+        expect(known.isNonVipBoost, isTrue);
+        expect(known.maxConcurrency, profile.nonVipConcurrency);
+        expect(known.chunkSize, LocalStreamProxy.defaultNonVipChunkSize);
+        expect(measured.isNonVipBoost, isTrue);
+        expect(measured.maxConcurrency, profile.quarkNonVipConcurrency);
+        expect(measured.chunkSize, LocalStreamProxy.defaultQuarkNonVipChunkSize);
+        expect(measured.maxBufferedChunks, greaterThan(profile.maxBufferedChunks));
+      } else {
+        expectBase(known);
+        expectBase(measured);
+      }
+    }
+  }, _Loopback()));
+
+  testWidgets('detail back button uses blur only outside TV mode', (tester) async {
+    final manager = _OfflineManager(await _storage());
+    addTearDown(manager.dispose);
+    for (final tv in [true, false]) {
+      CupoDeviceProfile.debugOverrideIsTv = tv;
+      await tester.pumpWidget(MaterialApp(
+        theme: CupoTheme.build(),
+        home: DetailPage(
+          sourceManager: manager,
+          initialItem: const VodItem(
+            siteKey: 'local', siteName: 'Local', id: 'one', title: 'Movie',
+          ),
+        ),
+      ));
+      await tester.pump();
+      final back = find.byIcon(Icons.arrow_back_ios_new_rounded);
+      expect(back, findsOneWidget);
+      expect(find.ancestor(of: back, matching: find.byType(BackdropFilter)),
+          tv ? findsNothing : findsOneWidget);
+    }
+  });
+
   test(
     'two Range windows share reservations alongside hot and HLS caches',
     () => HttpOverrides.runWithHttpOverrides(_checkProxy, _Loopback()),

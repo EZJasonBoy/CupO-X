@@ -8,6 +8,7 @@ import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/device_profile.dart';
 import '../../core/utils/episode_version_grouper.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -547,6 +548,16 @@ class _DetailPageState extends State<DetailPage> {
     };
   }
 
+  Widget _backButtonBackdrop(BuildContext context, {required Widget child}) {
+    if (CupoDeviceProfile.isTvMode(context) || CupoDeviceProfile.isLowMemoryAndroid) {
+      return child;
+    }
+    return BackdropFilter(
+      filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
@@ -782,8 +793,8 @@ class _DetailPageState extends State<DetailPage> {
                       onTap: () => Navigator.of(context).maybePop(),
                       builder: (_, focused, hovered) => ClipRRect(
                         borderRadius: BorderRadius.circular(24),
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                        child: _backButtonBackdrop(
+                          context,
                           child: AnimatedContainer(
                             duration: const Duration(milliseconds: 140),
                             padding: const EdgeInsets.symmetric(
