@@ -18,6 +18,7 @@ bool isTvActivateKey(LogicalKeyboardKey key) =>
 abstract final class CupoFocusNavigationTracker {
   static const Duration activeWindow = Duration(milliseconds: 350);
 
+  static final _ensuredTargetsThisFrame = <RenderObject>{};
   static bool _installed = false;
   static DateTime? _lastDirectionalAt;
 
@@ -53,6 +54,7 @@ abstract final class CupoFocusNavigationTracker {
   }
 
   static void reset() {
+    _ensuredTargetsThisFrame.clear();
     _lastDirectionalAt = null;
   }
 
@@ -78,6 +80,10 @@ abstract final class CupoFocusNavigationTracker {
   }) {
     final renderObject = context.findRenderObject();
     if (renderObject is! RenderBox || !renderObject.hasSize) return;
+    if (!_ensuredTargetsThisFrame.add(renderObject)) return;
+    if (_ensuredTargetsThisFrame.length == 1) {
+      scheduleMicrotask(_ensuredTargetsThisFrame.clear);
+    }
     RenderBox target = renderObject;
     RenderBox? innerVertical;
     var horizontal = false;

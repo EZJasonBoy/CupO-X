@@ -80,7 +80,11 @@ class CatVodJsEngine {
     MethodChannel? channel,
     this.nodeRpcTimeout = const Duration(seconds: 30),
     CatPawBundleHost? catPawHost,
-  })  : _http = httpClient ?? cupo_http.HttpClient(),
+    this.maxSessions = defaultMaxSessions,
+    this.maxModuleSourceCacheEntries = defaultMaxModuleSourceCacheEntries,
+  })  : assert(maxSessions > 0),
+        assert(maxModuleSourceCacheEntries > 0),
+        _http = httpClient ?? cupo_http.HttpClient(),
         _channel = channel ?? const MethodChannel(kChannelName),
         _catPawHost = catPawHost ?? CatPawBundleHost.shared {
     _catPawHost.addOnBundleStoppedListener(_onCatPawBundleStopped);
@@ -89,6 +93,25 @@ class CatVodJsEngine {
   static const String kChannelName = 'com.cupo.x/js_runtime';
   static const int maxImportDepth = 8;
   static const int maxInlinedModules = 32;
+  static const int defaultMaxSessions = 32;
+  static const int defaultMaxModuleSourceCacheEntries = 64;
+
+  final int maxSessions;
+  final int maxModuleSourceCacheEntries;
+
+  @visibleForTesting
+  int get activeSessionCount => _sessions.length;
+  @visibleForTesting
+  int get moduleSourceCacheCount => _moduleSourceCache.length;
+  @visibleForTesting
+  List<String> get cachedSessionKeys => List.unmodifiable(_sessions.keys);
+  @visibleForTesting
+  List<String> get cachedModuleSourceKeys => List.unmodifiable(_moduleSourceCache.keys);
+  @visibleForTesting
+  int? get fallbackContextCount {
+    final driver = _driver;
+    return driver is _DartFallbackDriver ? driver._contexts.length : null;
+  }
 
   final cupo_http.HttpClient _http;
   final CatVodJsRuntimeMode runtimeMode;
@@ -182,13 +205,8 @@ class CatVodJsEngine {
     _initializedCatPawSites.clear();
     _initializedCatPawCacheKeys.clear();
     await stopUnusedCatPawBundles(keepBundleUrls: keepBundleUrls);
-    final drv = _driver;
-    if (drv != null) {
-      for (final s in oldSessions) {
-        try {
-          await drv.disposeContext(s.contextId);
-        } catch (_) {}
-      }
+    for (final session in oldSessions) {
+      await _disposeContext(session.contextId);
     }
   }
 
@@ -297,8 +315,7 @@ class CatVodJsEngine {
         body: const {'filter': true},
       );
     } else {
-      final session = await _getOrInitSession(site);
-      rawHome = await _callSpider(session, 'home', const [true]);
+      rawHome = await _callSpider(site, 'home', const [true]);
     }
     if (!identical(filters, _categoryFiltersCache)) throw StateError('站源已切换');
     final homeMap = _decodeSpiderMap(rawHome);
@@ -342,8 +359,7 @@ class CatVodJsEngine {
             body: const {},
           );
         } else {
-          final session = await _getOrInitSession(site);
-          rawHomeVod = await _callSpider(session, 'homeVod', const []);
+          rawHomeVod = await _callSpider(site, 'homeVod', const []);
         }
         final homeVodMap = _decodeSpiderMap(rawHomeVod);
         items = _parseVodList(homeVodMap['list'], site);
@@ -367,8 +383,7 @@ class CatVodJsEngine {
         body: const {},
       );
     } else {
-      final session = await _getOrInitSession(site);
-      raw = await _callSpider(session, 'homeVod', const []);
+      raw = await _callSpider(site, 'homeVod', const []);
     }
     final map = _decodeSpiderMap(raw);
     return _parseVodList(map['list'], site);
@@ -402,9 +417,8 @@ class CatVodJsEngine {
         },
       );
     } else {
-      final session = await _getOrInitSession(site);
       raw = await _callSpider(
-        session,
+        site,
         'category',
         [typeId, '$page', extend.isNotEmpty, extend],
       );
@@ -432,8 +446,7 @@ class CatVodJsEngine {
           body: {'id': vodId},
         );
       } else {
-        final session = await _getOrInitSession(site);
-        raw = await _callSpider(session, 'detail', [vodId]);
+        raw = await _callSpider(site, 'detail', [vodId]);
       }
       final map = _decodeSpiderMap(raw);
       final items = _parseVodList(
@@ -489,8 +502,7 @@ class CatVodJsEngine {
           body: {'wd': kw, 'quick': quick, 'page': '$page'},
         );
       } else {
-        final session = await _getOrInitSession(site);
-        raw = await _callSpider(session, 'search', [kw, quick, '$page']);
+        raw = await _callSpider(site, 'search', [kw, quick, '$page']);
       }
       final map = _decodeSpiderMap(raw);
       return _parseVodList(map['list'], site);
@@ -519,8 +531,7 @@ class CatVodJsEngine {
           body: {'flag': flag, 'id': id, 'flags': flags},
         );
       } else {
-        final session = await _getOrInitSession(site);
-        raw = await _callSpider(session, 'play', [flag, id, flags]);
+        raw = await _callSpider(site, 'play', [flag, id, flags]);
       }
       final map = _decodeSpiderMap(raw);
 
@@ -691,7 +702,8 @@ class CatVodJsEngine {
     int maxDepth = maxImportDepth,
     int maxModules = maxInlinedModules,
   }) async {
-    final entrySource = await _fetchModuleSource(entryUrl);
+    final sourceCache = _moduleSourceCache;
+    final entrySource = await _fetchModuleSource(sourceCache, entryUrl);
     if (isQuickJsBytecode(entrySource)) {
       throw const CatVodUnsupportedBytecodeException();
     }
@@ -721,14 +733,14 @@ class CatVodJsEngine {
         raw = entrySource;
       } else {
         try {
-          raw = await _fetchModuleSource(modUrl);
+          raw = await _fetchModuleSource(sourceCache, modUrl);
         } catch (e) {
           final safeEntry = cupo_http.HttpClient.maskUserInfoForDisplay(entryUrl);
           final safeMod = cupo_http.HttpClient.maskUserInfoForDisplay(modUrl);
           final safeErr = cupo_http.HttpClient.redactCredentialsInText('$e');
           _recordError('bundle', safeEntry, 'Dependency fetch failed ($safeMod): $safeErr');
           const stub = '// unavailable external dependency degraded safely';
-          _moduleSourceCache[modUrl] = stub;
+          _writeCachedModuleSource(sourceCache, modUrl, stub);
           orderedModules.add((id: modUrl, body: stub));
           return '';
         }
@@ -744,7 +756,7 @@ class CatVodJsEngine {
             'Dependency returned HTML error/WAF page ($safeMod); degraded safely',
           );
           const stub = '// HTML error page dependency degraded safely';
-          _moduleSourceCache[modUrl] = stub;
+          _writeCachedModuleSource(sourceCache, modUrl, stub);
           orderedModules.add((id: modUrl, body: stub));
           return '';
         }
@@ -816,9 +828,26 @@ class CatVodJsEngine {
     );
   }
 
-  Future<String> _fetchModuleSource(String url) async {
-    final cache = _moduleSourceCache;
-    final cached = cache[url];
+  String? _readCachedModuleSource(Map<String, String> cache, String url) {
+    final content = cache.remove(url);
+    if (content != null) cache[url] = content;
+    return content;
+  }
+
+  void _writeCachedModuleSource(
+    Map<String, String> cache,
+    String url,
+    String content,
+  ) {
+    cache.remove(url);
+    cache[url] = content;
+    while (cache.length > maxModuleSourceCacheEntries) {
+      cache.remove(cache.keys.first);
+    }
+  }
+
+  Future<String> _fetchModuleSource(Map<String, String> cache, String url) async {
+    final cached = _readCachedModuleSource(cache, url);
     if (cached != null) return cached;
 
     final uri = Uri.tryParse(url);
@@ -829,7 +858,7 @@ class CatVodJsEngine {
     final text = isLoopback
         ? await _http.getText(url)
         : await _http.getTextWithVpnOrDirectFallback(url);
-    cache[url] = text;
+    _writeCachedModuleSource(cache, url, text);
     return text;
   }
 
@@ -1976,23 +2005,57 @@ class CatVodJsEngine {
     return msg.contains('NO_CONTEXT') || msg.contains('Context not found');
   }
 
-  Future<_SpiderSession> _getOrInitSession(SiteConfig site) async {
+  Future<void> _disposeContext(String contextId) async {
+    try {
+      await _driver?.disposeContext(contextId);
+    } catch (_) {
+      // The worker may already have discarded this context.
+    }
+  }
+
+  Future<void> _evictExcessSessions({String? protectedKey}) async {
+    while (_sessions.length > maxSessions) {
+      final oldest = _sessions.entries.where((entry) =>
+          entry.key != protectedKey &&
+          entry.value.activeCalls == 0).firstOrNull;
+      if (oldest == null) return;
+      _sessions.remove(oldest.key);
+      await _disposeContext(oldest.value.contextId);
+    }
+  }
+
+  Future<_SpiderSession> _getOrInitSession(
+    SiteConfig site, {
+    bool forCall = false,
+  }) async {
     final cacheKey = _sessionCacheKey(site);
-    final existing = _sessions[cacheKey];
-    if (existing != null) return existing;
+    final existing = _sessions.remove(cacheKey);
+    if (existing != null) {
+      // Reserve before yielding so another site's init cannot evict this call.
+      if (forCall) existing.activeCalls++;
+      _sessions[cacheKey] = existing;
+      return existing;
+    }
 
     final pending = _pendingInits[cacheKey];
-    if (pending != null) return pending;
+    if (pending != null) {
+      final session = await pending;
+      if (!identical(_sessions[cacheKey], session)) throw StateError('站源已切换');
+      if (forCall) session.activeCalls++;
+      return session;
+    }
 
-    final future = _createAndInitSession(site, cacheKey);
+    final future = _createAndInitSession(site);
     _pendingInits[cacheKey] = future;
     try {
       final session = await future;
       if (!identical(_pendingInits[cacheKey], future)) {
-        await _driver?.disposeContext(session.contextId);
+        await _disposeContext(session.contextId);
         throw StateError('站源已切换');
       }
+      if (forCall) session.activeCalls++;
       _sessions[cacheKey] = session;
+      await _evictExcessSessions(protectedKey: cacheKey);
       return session;
     } finally {
       if (identical(_pendingInits[cacheKey], future)) {
@@ -2002,8 +2065,7 @@ class CatVodJsEngine {
   }
 
   Future<_SpiderSession> _createAndInitSession(
-    SiteConfig site,
-    String cacheKey, {
+    SiteConfig site, {
     bool allowRetry = true,
   }) async {
     final driver = await _getDriver();
@@ -2019,18 +2081,18 @@ class CatVodJsEngine {
       );
       await driver.evalModule(contextId: contextId, code: bundled.bundleCode);
 
-      final session = _SpiderSession(
-        contextId: contextId,
-        site: site,
-        isCatVodEvalReturn: bundled.isCatVodEvalReturn,
-      );
-
       final initArg = _buildInitArg(site, bundled.isCatVodEvalReturn);
-      await _callSpider(session, 'init', [initArg], allowRebuild: false);
-      return session;
+      await driver.callSpiderMethod(
+        contextId: contextId,
+        method: 'init',
+        args: [initArg],
+        localStore: _localStore,
+      );
+      return _SpiderSession(contextId);
     } catch (e) {
+      await _disposeContext(contextId);
       if (allowRetry && _isNoContextError(e)) {
-        return _createAndInitSession(site, cacheKey, allowRetry: false);
+        return _createAndInitSession(site, allowRetry: false);
       }
       rethrow;
     }
@@ -2055,13 +2117,14 @@ class CatVodJsEngine {
   }
 
   Future<dynamic> _callSpider(
-    _SpiderSession session,
+    SiteConfig site,
     String method,
     List<dynamic> args, {
     bool allowRebuild = true,
   }) async {
-    final driver = await _getDriver();
+    final session = await _getOrInitSession(site, forCall: true);
     try {
+      final driver = await _getDriver();
       return await driver.callSpiderMethod(
         contextId: session.contextId,
         method: method,
@@ -2069,14 +2132,18 @@ class CatVodJsEngine {
         localStore: _localStore,
       );
     } catch (e) {
-      if (allowRebuild && method != 'init' && _isNoContextError(e)) {
-        final cacheKey = _sessionCacheKey(session.site);
+      if (allowRebuild && _isNoContextError(e)) {
+        final cacheKey = _sessionCacheKey(site);
         if (!identical(_sessions[cacheKey], session)) rethrow;
         _sessions.remove(cacheKey);
-        final rebuilt = await _getOrInitSession(session.site);
-        return _callSpider(rebuilt, method, args, allowRebuild: false);
+        return _callSpider(site, method, args, allowRebuild: false);
       }
       rethrow;
+    } finally {
+      session.activeCalls--;
+      if (session.activeCalls == 0 && _sessions.length > maxSessions) {
+        await _evictExcessSessions();
+      }
     }
   }
 
@@ -2520,15 +2587,10 @@ class CatVodJsEngine {
 }
 
 class _SpiderSession {
-  const _SpiderSession({
-    required this.contextId,
-    required this.site,
-    required this.isCatVodEvalReturn,
-  });
+  _SpiderSession(this.contextId);
 
   final String contextId;
-  final SiteConfig site;
-  final bool isCatVodEvalReturn;
+  int activeCalls = 0;
 }
 
 // =============================================================================
@@ -2652,6 +2714,68 @@ return (async function() {
   }
 }
 
+class _LoopbackHostReqBridge {
+  _LoopbackHostReqBridge(this.onHostReq);
+
+  final CatVodHostReqFn onHostReq;
+  HttpServer? _server;
+  bool _closed = false;
+  late final String token;
+  int get port => _server!.port;
+
+  Future<void> start() async {
+    final random = Random.secure();
+    token = List.generate(16, (_) =>
+        random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    if (_closed) {
+      // Disposal raced the asynchronous bind.
+      await server.close(force: true);
+      throw StateError('Host request bridge closed during startup');
+    }
+    _server = server;
+    server.listen(_handleBridgeHttp);
+  }
+
+  Future<void> _handleBridgeHttp(HttpRequest request) async {
+    var status = HttpStatus.forbidden;
+    var payload = '{"code":0,"content":"","headers":{}}';
+    try {
+      if (request.method == 'POST' &&
+          request.uri.path == '/__cupo_req' &&
+          request.headers.value('x-cupo-bridge-token') == token) {
+        final rawBody = await utf8.decoder.bind(request).join();
+        final body = jsonDecode(rawBody) as Map<String, dynamic>;
+        final url = (body['url'] ?? '').toString();
+        final opts = body['options'] is Map
+            ? Map<String, dynamic>.from(body['options'] as Map)
+            : const <String, dynamic>{};
+        final result = await onHostReq(url, opts);
+        payload = jsonEncode(result);
+        status = HttpStatus.ok;
+      }
+    } catch (_) {
+      status = HttpStatus.internalServerError;
+    }
+    try {
+      final response = request.response;
+      response.statusCode = status;
+      response.headers.contentType = ContentType.json;
+      response.write(payload);
+      await response.close();
+    } on IOException {
+      // The worker can disconnect while its host request is in flight.
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    final server = _server;
+    _server = null;
+    await server?.close(force: true);
+  }
+}
+
 /// Tier 2A: Persistent zero-dependency Node.js worker process communicating via
 /// NDJSON over stdin/stdout + ephemeral loopback HTTP bridge for `req()`.
 class _NodeWorkerDriver implements _JsRuntimeDriver {
@@ -2665,9 +2789,8 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
   final CatVodHostReqFn onHostReq;
   final Duration rpcTimeout;
 
-  HttpServer? _bridgeServer;
+  late final _bridge = _LoopbackHostReqBridge(onHostReq);
   Process? _process;
-  String _bridgeToken = '';
   int _seq = 1;
   final Map<int, Completer<Map<String, dynamic>>> _pending = {};
 
@@ -2677,19 +2800,25 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
   String get backendName => 'node_worker';
 
   Future<void> start() async {
-    final rnd = Random.secure();
-    _bridgeToken = List.generate(16, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    try {
+      await _bridge.start();
+      final workerScript = _buildNodeWorkerScript(_bridge.port, _bridge.token);
+      _process = await Process.start(
+        nodeExecutable,
+        ['-e', workerScript],
+        runInShell: false,
+      );
+      if (_bridge._closed) {
+        throw StateError('Node worker disposed during startup');
+      }
+      _listenToWorker();
+    } catch (_) {
+      await dispose();
+      rethrow;
+    }
+  }
 
-    _bridgeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _bridgeServer!.listen(_handleBridgeHttp);
-
-    final workerScript = _buildNodeWorkerScript(_bridgeServer!.port, _bridgeToken);
-    _process = await Process.start(
-      nodeExecutable,
-      ['-e', workerScript],
-      runInShell: false,
-    );
-
+  void _listenToWorker() {
     _process!.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
@@ -2717,35 +2846,6 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
     );
     // Drain stderr silently so OS pipe buffer never fills up.
     _process!.stderr.drain<void>();
-  }
-
-  Future<void> _handleBridgeHttp(HttpRequest request) async {
-    try {
-      if (request.method == 'POST' &&
-          request.uri.path == '/__cupo_req' &&
-          request.headers.value('x-cupo-bridge-token') == _bridgeToken) {
-        final rawBody = await utf8.decoder.bind(request).join();
-        final body = jsonDecode(rawBody) as Map<String, dynamic>;
-        final url = (body['url'] ?? '').toString();
-        final opts = body['options'] is Map
-            ? Map<String, dynamic>.from(body['options'] as Map)
-            : const <String, dynamic>{};
-        final result = await onHostReq(url, opts);
-        request.response.statusCode = HttpStatus.ok;
-        request.response.headers.contentType = ContentType.json;
-        request.response.write(jsonEncode(result));
-        await request.response.close();
-        return;
-      }
-      request.response.statusCode = HttpStatus.forbidden;
-      await request.response.close();
-    } catch (_) {
-      try {
-        request.response.statusCode = HttpStatus.internalServerError;
-        request.response.write('{"code":0,"content":"","headers":{}}');
-        await request.response.close();
-      } catch (_) {}
-    }
   }
 
   Future<Map<String, dynamic>> _rpc(Map<String, dynamic> req) async {
@@ -2841,13 +2941,7 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
         proc.kill();
       } catch (_) {}
     }
-    final srv = _bridgeServer;
-    _bridgeServer = null;
-    if (srv != null) {
-      try {
-        await srv.close(force: true);
-      } catch (_) {}
-    }
+    await _bridge.close();
   }
 
   static String _buildNodeWorkerScript(int bridgePort, String token) {
@@ -2966,45 +3060,12 @@ class _OsascriptDriver implements _JsRuntimeDriver {
   final CatVodHostReqFn onHostReq;
   final Map<String, ({String prelude, String code, List<List<dynamic>> initCalls})>
       _contexts = {};
-  HttpServer? _bridgeServer;
-  String _bridgeToken = '';
+  late final _bridge = _LoopbackHostReqBridge(onHostReq);
 
   @override
   String get backendName => 'osascript';
 
-  Future<void> start() async {
-    final rnd = Random.secure();
-    _bridgeToken = List.generate(12, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
-    _bridgeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _bridgeServer!.listen((request) async {
-      try {
-        if (request.method == 'POST' &&
-            request.uri.path == '/__cupo_req' &&
-            request.headers.value('x-cupo-bridge-token') == _bridgeToken) {
-          final body = jsonDecode(await utf8.decoder.bind(request).join())
-              as Map<String, dynamic>;
-          final result = await onHostReq(
-            (body['url'] ?? '').toString(),
-            body['options'] is Map
-                ? Map<String, dynamic>.from(body['options'] as Map)
-                : const {},
-          );
-          request.response.statusCode = HttpStatus.ok;
-          request.response.headers.contentType = ContentType.json;
-          request.response.write(jsonEncode(result));
-          await request.response.close();
-          return;
-        }
-        request.response.statusCode = HttpStatus.forbidden;
-        await request.response.close();
-      } catch (_) {
-        try {
-          request.response.statusCode = HttpStatus.internalServerError;
-          await request.response.close();
-        } catch (_) {}
-      }
-    });
-  }
+  Future<void> start() => _bridge.start();
 
   @override
   Future<void> createContext({
@@ -3043,7 +3104,7 @@ class _OsascriptDriver implements _JsRuntimeDriver {
       ctx.initCalls.add(args);
     }
 
-    final port = _bridgeServer!.port;
+    final port = _bridge.port;
     final script = '''
 ObjC.import('Foundation');
 const globalThis = this;
@@ -3056,7 +3117,7 @@ globalThis.__cupoNativeReq = function(reqId, url, optsJson) {
   const req = \$.NSMutableURLRequest.requestWithURL(nsUrl);
   req.HTTPMethod = 'POST';
   req.setValueForHTTPHeaderField('application/json', 'Content-Type');
-  req.setValueForHTTPHeaderField(${jsonEncode(_bridgeToken)}, 'X-Cupo-Bridge-Token');
+  req.setValueForHTTPHeaderField(${jsonEncode(_bridge.token)}, 'X-Cupo-Bridge-Token');
   req.HTTPBody = \$(bodyStr).dataUsingEncoding(\$.NSUTF8StringEncoding);
   const data = \$.NSURLConnection.sendSynchronousRequestReturningResponseError(req, null, null);
   const respText = data ? ObjC.unwrap(\$.NSString.alloc.initWithDataEncoding(data, \$.NSUTF8StringEncoding)) : '{"code":0,"content":"","headers":{}}';
@@ -3133,8 +3194,7 @@ __out || '{"ok":false,"error":"JXA async execution timed out","localDirty":{}}';
   @override
   Future<void> dispose() async {
     _contexts.clear();
-    await _bridgeServer?.close(force: true);
-    _bridgeServer = null;
+    await _bridge.close();
   }
 }
 

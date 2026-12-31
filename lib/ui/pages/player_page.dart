@@ -20,6 +20,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
 import '../../core/player/mpv_error_classifier.dart';
+import '../../core/player/player_backend_controller.dart';
 import '../../core/player/player_device_controls.dart';
 import '../../core/player/subtitle_support.dart';
 import '../../core/player/player_aspect_mode.dart';
@@ -33,6 +34,11 @@ import '../widgets/dlna_cast_widgets.dart';
 import '../widgets/episode_picker_widgets.dart';
 import '../widgets/player_touch_gesture_layer.dart';
 import '../widgets/tv_focusable.dart';
+import '../widgets/player/player_live_channel_sheet.dart';
+import '../widgets/player/player_overlays.dart';
+import '../widgets/player/player_quality_route_sheet.dart';
+import '../widgets/player/player_speed_skip_sheet.dart';
+import '../widgets/player/player_tracks_sheet.dart';
 
 /// Native `media_kit` (`libmpv`) 4K hardware-accelerated cinema player
 /// supporting both VOD (with Quark/UC 4K direct resolution, history resume,
@@ -220,15 +226,11 @@ class _PlayerPageState extends State<PlayerPage> {
   final _dlna = DlnaCastService();
   final _iosCastBridge = IosNativeCastBridge.instance;
   StreamSubscription<AirPlayState>? _airPlayStates;
-  bool get _isAirPlayCast => _airPlayStates != null && _castDevice != null;
-  DlnaDevice? _castDevice;
-  CastDeliveryMode _castMode = CastDeliveryMode.direct;
+  final _backend = PlayerBackendCoordinator();
+  DlnaDevice? get _castDevice => _backend.castDevice;
+  bool get _isNativeEdrActive => _backend.isAppleEdrActive;
   Timer? _castPoll;
-  bool _castBusy = false;
-  bool _castPlaying = false;
   bool _pollingCast = false;
-  bool _localMediaChanged = false;
-  String _castMessage = '';
   bool get _useAudioFocus =>
       !widget.testDisableNativePlayer && !kIsWeb && Platform.isAndroid;
   bool _isScreenLocked = false;
@@ -345,21 +347,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
   DoviEnginePreference _doviPref = DoviEnginePreference.auto;
   ActiveDoviEngine _activeDoviEngine = ActiveDoviEngine.none;
-  bool _isNativeEdrActive = false;
-  bool _nativeEdrFailed = false;
-  String? _doviContainer;
-  int? _doviContainerProfile;
   String? _activeStreamUrl;
   Map<String, String> _activeStreamHeaders = const {};
   String? _activeUpstreamStreamUrl;
   Map<String, String> _activeUpstreamStreamHeaders = const {};
-  String? _mpvColorMatrix;
-  String? _mpvColorLevels;
-  String? _mpvPrimaries;
-  String? _mpvGamma;
-  String? _mpvPixelFormat;
-  String? _mpvHwPixelFormat;
-  String? _appliedDoviShaderKey;
   File? _tempDoviShaderFile;
   Timer? _nativeEdrTimeoutTimer;
   Future<void> _doviSyncQueue = Future<void>.value();
@@ -548,12 +539,12 @@ class _PlayerPageState extends State<PlayerPage> {
     if (token == null || token.isEmpty) return;
     final stats = widget.sourceManager.panResolver.getProxyStats(token);
     var metadataChanged = false;
-    if (stats.doviProfile != null && stats.doviProfile != _doviContainerProfile) {
-      _doviContainerProfile = stats.doviProfile;
+    if (stats.doviProfile != null && stats.doviProfile != _backend.doviContainerProfile) {
+      _backend.doviContainerProfile = stats.doviProfile;
       metadataChanged = true;
     }
-    if (stats.container != null && stats.container != _doviContainer) {
-      _doviContainer = stats.container;
+    if (stats.container != null && stats.container != _backend.doviContainer) {
+      _backend.doviContainer = stats.container;
       metadataChanged = true;
     }
     if (metadataChanged) {
@@ -667,8 +658,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _proxyBufferedBytes = 0;
     _throttleGuard.reset();
     if (notify) _publishBufferStatus();
-    _doviContainer = null;
-    _doviContainerProfile = null;
+    _backend.doviContainer = null;
+    _backend.doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
       await widget.sourceManager.panResolver.releaseProxyStream(token);
     }
@@ -895,7 +886,7 @@ class _PlayerPageState extends State<PlayerPage> {
     List<SubtitleTrack> rawTracks, {
     bool forceReevaluate = false,
   }) {
-    if (_isDisposing || !mounted || _isNativeEdrActive) return;
+    if (!_acceptMpvEvents) return;
     final realTracks =
         rawTracks.where((t) => t.id != 'auto' && t.id != 'no').toList();
 
@@ -1100,14 +1091,14 @@ class _PlayerPageState extends State<PlayerPage> {
     if (intro != null) {
       unawaited(_seekToPosition(Duration(milliseconds: intro), exact: true));
       _showHudHint('已跳过片头 ${formatPlaybackTime(intro)}');
-    } else if (!_isNativeEdrActive && pending > 2000 && pending < durationMs - 3000) {
+    } else if (_backend.isMpvActive && pending > 2000 && pending < durationMs - 3000) {
       unawaited(_seekToPosition(Duration(milliseconds: pending), exact: true));
       _showHudHint('已续播至 ${formatPlaybackTime(pending)}');
     }
   }
 
   Future<void> _readMediaProperty({required bool chapters, VideoParams? videoParams}) async {
-    if (_isDisposing || !mounted || _isNativeEdrActive) return;
+    if (!_acceptMpvEvents) return;
     final platform = _player?.platform;
     if (platform is! NativePlayer || platform.disposed) return;
     final token = _openMediaToken;
@@ -1137,7 +1128,7 @@ class _PlayerPageState extends State<PlayerPage> {
       debugPrint('[PlayerPage] $name: ${error.runtimeType}');
     }
     if (_isDisposing || !mounted || platform.disposed || token != _openMediaToken ||
-        _isNativeEdrActive || (!widget.isLiveMode && _isResolving)) {
+        !_backend.acceptsMpvStreamEvents || (!widget.isLiveMode && _isResolving)) {
       return;
     }
     if (chapters) {
@@ -1229,6 +1220,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _publishProgress();
   }
 
+  bool get _acceptMpvEvents =>
+      mounted && !_isDisposing && _backend.acceptsMpvStreamEvents;
+
   void _bindPlayerStreams() {
     final player = _player;
     if (player == null) return;
@@ -1237,7 +1231,7 @@ class _PlayerPageState extends State<PlayerPage> {
       var previous = '';
       final elapsed = Stopwatch();
       _subs.add(player.stream.log.listen((log) {
-        if (_isDisposing || !mounted) return;
+        if (!_acceptMpvEvents) return;
         if (token != _openMediaToken) {
           token = _openMediaToken;
           count = 0;
@@ -1257,7 +1251,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     _subs.add(
       player.stream.tracks.listen((tracks) {
-        if (_isDisposing || !mounted) return;
+        if (!_acceptMpvEvents) return;
         _handleSubtitleTracksUpdated(tracks.subtitle);
         if (_preferredAudioLang.isNotEmpty && _autoSelectedAudioOpenToken != _openMediaToken) {
           final audio = tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
@@ -1274,7 +1268,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.track.listen((track) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         final sub = track.subtitle;
         if (sub.id == 'no') {
           _activeSubtitleTrackId = null;
@@ -1292,7 +1286,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.playing.listen((playing) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         if (_useAudioFocus && playing && !_isPlaying) {
           unawaited(_deviceControls.requestAudioFocus());
         }
@@ -1301,20 +1295,20 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.buffering.listen((buffering) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         _isBuffering = buffering;
         _publishBufferStatus();
       }),
     );
     _subs.add(
       player.stream.buffer.listen((buf) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         _onBuffer(buf);
       }),
     );
     _subs.add(
       player.stream.bufferingPercentage.listen((pct) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
           _bufferingPercent = pct;
           _publishBufferStatus();
@@ -1323,37 +1317,33 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.position.listen((pos) {
-        if (_castDevice != null || _localMediaChanged) return;
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         if (!widget.isLiveMode && _isResolving) return;
         _onPosition(pos);
       }),
     );
     _subs.add(
       player.stream.duration.listen((dur) {
-        if (_castDevice != null || _localMediaChanged) return;
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         if (!widget.isLiveMode && _isResolving) return;
         _onDuration(dur);
       }),
     );
     _subs.add(
       player.stream.volume.listen((vol) {
-        if (_isDisposing || !mounted || _isNativeEdrActive) return;
+        if (!_acceptMpvEvents) return;
         setState(() => _volume = vol);
       }),
     );
     _subs.add(
       player.stream.completed.listen((completed) {
-        if (_castDevice != null || _localMediaChanged) return;
-        if (_isDisposing || !mounted || _isNativeEdrActive || widget.isLiveMode) return;
+        if (!_acceptMpvEvents || widget.isLiveMode) return;
         _onCompletionChanged(completed);
       }),
     );
     _subs.add(
       player.stream.videoParams.listen((vp) {
-        if (_castDevice != null || _localMediaChanged) return;
-        if (_isDisposing || !mounted) return;
+        if (!_acceptMpvEvents) return;
         if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
           unawaited(_readMediaProperty(chapters: false, videoParams: vp));
           if (!widget.isLiveMode && _chapterQuery.retry && _chapterQuery.token == _openMediaToken) {
@@ -1364,19 +1354,18 @@ class _PlayerPageState extends State<PlayerPage> {
             _liveConnectWatchdog?.cancel();
           }
         }
-        _mpvColorMatrix = vp.colormatrix;
-        _mpvColorLevels = vp.colorlevels;
-        _mpvPrimaries = vp.primaries;
-        _mpvGamma = vp.gamma;
-        _mpvPixelFormat = vp.pixelformat;
-        _mpvHwPixelFormat = vp.hwPixelformat;
+        _backend.mpvColorMatrix = vp.colormatrix;
+        _backend.mpvColorLevels = vp.colorlevels;
+        _backend.mpvPrimaries = vp.primaries;
+        _backend.mpvGamma = vp.gamma;
+        _backend.mpvPixelFormat = vp.pixelformat;
+        _backend.mpvHwPixelFormat = vp.hwPixelformat;
         _scheduleDoviSync();
       }),
     );
     _subs.add(
       player.stream.error.listen((err) {
-        if (_castDevice != null || _localMediaChanged) return;
-        if (_isDisposing || !mounted || err.trim().isEmpty) return;
+        if (!_acceptMpvEvents || err.trim().isEmpty) return;
         if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
           debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: ${CrashBlackBox.sanitize(err)}');
           return;
@@ -1411,15 +1400,15 @@ class _PlayerPageState extends State<PlayerPage> {
       fileName: ep?.panFileName ?? '',
       qualityLabel: variant?.label ?? _qualityLabel,
       streamUrl: _activeStreamUrl ?? variant?.url ?? '',
-      container: _doviContainer,
-      containerDoviProfile: _doviContainerProfile,
-      colormatrix: _mpvColorMatrix,
-      colorlevels: _mpvColorLevels,
-      primaries: _mpvPrimaries,
-      gamma: _mpvGamma,
-      pixelformat: _mpvPixelFormat,
-      hwPixelformat: _mpvHwPixelFormat,
-      nativeEdrFailed: _nativeEdrFailed,
+      container: _backend.doviContainer,
+      containerDoviProfile: _backend.doviContainerProfile,
+      colormatrix: _backend.mpvColorMatrix,
+      colorlevels: _backend.mpvColorLevels,
+      primaries: _backend.mpvPrimaries,
+      gamma: _backend.mpvGamma,
+      pixelformat: _backend.mpvPixelFormat,
+      hwPixelformat: _backend.mpvHwPixelFormat,
+      nativeEdrFailed: _backend.nativeEdrFailed,
     );
   }
 
@@ -1427,7 +1416,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isDisposing || !mounted || call.method != 'onState') return;
     final args = call.arguments;
     if (args is! Map) return;
-    if (!_isNativeEdrActive || _isResolving || _castDevice != null) return;
+    if (!_backend.acceptsAppleEdrEvents || _isResolving) return;
 
     final failed = args['failed'] == true;
     final completed = args['completed'] == true;
@@ -1469,10 +1458,10 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
     }
-    if (!_isDisposing && mounted && _isNativeEdrActive) {
-      setState(() => _isNativeEdrActive = false);
+    if (!_isDisposing && mounted && _backend.isAppleEdrActive) {
+      setState(_backend.deactivateAppleEdrToMpv);
     } else {
-      _isNativeEdrActive = false;
+      _backend.deactivateAppleEdrToMpv();
     }
   }
 
@@ -1497,12 +1486,11 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       debugPrint('[PlayerPage] pause failed: ${e.runtimeType}');
     }
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || !_backend.activateAppleEdr()) return;
 
     _hasReceivedValidPlayback = false;
     _nativeEdrTimeoutTimer?.cancel();
     setState(() {
-      _isNativeEdrActive = true;
       _activeDoviEngine = ActiveDoviEngine.nativeAppleEdr;
       _isBuffering = true;
       _publishBufferStatus();
@@ -1517,7 +1505,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
         'mode': _aspectSpec.appleVideoGravity,
       });
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || !_backend.acceptsAppleEdrEvents) return;
       await _nativeEdrChannel.invokeMethod<void>('open', {
         'url': streamUrl,
         'headers': headers,
@@ -1526,9 +1514,9 @@ class _PlayerPageState extends State<PlayerPage> {
         'volume': _volume.clamp(0.0, 100.0),
         'autoplay': true,
       });
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || !_backend.acceptsAppleEdrEvents) return;
       _nativeEdrTimeoutTimer = Timer(const Duration(seconds: 10), () {
-        if (mounted && _castDevice == null && _isNativeEdrActive && !_hasReceivedValidPlayback) {
+        if (mounted && _backend.acceptsAppleEdrEvents && !_hasReceivedValidPlayback) {
           unawaited(
             _fallbackFromNativeEdrToMpv(
               reason: '原生 EDR 缓冲超时，已切换至 GPU 校色',
@@ -1545,10 +1533,10 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _resumeMpvFromNativeEdr() async {
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || _backend.isCastActive) return;
     final resumeMs = _position.inMilliseconds;
     await _disposeNativeEdrPlayer();
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || _backend.isCastActive) return;
     _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
     final url = _activeStreamUrl;
     if (url != null && url.isNotEmpty) {
@@ -1556,7 +1544,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _resetSubtitleStateForOpen();
       final openToken = _openMediaToken;
       await _mpvTuningFuture;
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       await _player?.open(
         Media(
           url,
@@ -1564,22 +1552,22 @@ class _PlayerPageState extends State<PlayerPage> {
               _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
         ),
       );
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       await _attachExternalSubtitlesForCurrentOpen(openToken);
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       await _player?.setRate(_speed);
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       await _player?.setVolume(_volume);
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       await _applyAspectToUnderlyingEngines(_aspectSpec);
-      if (_isDisposing || !mounted) return;
+      if (_isDisposing || !mounted || _backend.isCastActive) return;
       _syncVideoViewAspectParameters(_aspectSpec);
     }
   }
 
   Future<void> _fallbackFromNativeEdrToMpv({required String reason}) async {
-    if (_isDisposing || !mounted) return;
-    _nativeEdrFailed = true;
+    if (_isDisposing || !mounted || _backend.isCastActive) return;
+    _backend.nativeEdrFailed = true;
     await _resumeMpvFromNativeEdr();
     if (_isDisposing || !mounted) return;
     _showHudHint(reason);
@@ -1588,12 +1576,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _syncDoviCorrection() async {
     if (_isDisposing || !mounted || _isAndroidMediacodecEmbed) return;
-    if (widget.isLiveMode || _castDevice != null) return;
+    if (widget.isLiveMode || _backend.isCastActive) return;
 
     final seq = _loadSeq;
     final requireProfile5 = !kIsWeb && Platform.isAndroid &&
         _doviPref == DoviEnginePreference.auto;
-    final targetEngine = requireProfile5 && _doviContainerProfile != 5
+    final targetEngine = requireProfile5 && _backend.doviContainerProfile != 5
         ? ActiveDoviEngine.none
         : DoviP5Shader.selectEngine(
             _buildDoviDetectionInput(),
@@ -1602,7 +1590,7 @@ class _PlayerPageState extends State<PlayerPage> {
           );
 
     if (targetEngine == ActiveDoviEngine.nativeAppleEdr) {
-      if (!_isNativeEdrActive && (_activeStreamUrl?.isNotEmpty ?? false)) {
+      if (_backend.isMpvActive && (_activeStreamUrl?.isNotEmpty ?? false)) {
         final resumeMs = _position.inMilliseconds > 1500
             ? _position.inMilliseconds
             : _pendingSeekMs;
@@ -1613,7 +1601,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
-    if (_isNativeEdrActive) {
+    if (_backend.isAppleEdrActive) {
       await _resumeMpvFromNativeEdr();
       if (_isDisposing || !mounted) return;
     }
@@ -1622,18 +1610,18 @@ class _PlayerPageState extends State<PlayerPage> {
     if (platform is! NativePlayer) return;
 
     final shouldEnableShader = targetEngine == ActiveDoviEngine.mpvGpuShader;
-    final matrixKey = DoviP5Shader.normalizeColorMatrix(_mpvColorMatrix);
-    final levelsKey = DoviP5Shader.normalizeColorLevels(_mpvColorLevels);
+    final matrixKey = DoviP5Shader.normalizeColorMatrix(_backend.mpvColorMatrix);
+    final levelsKey = DoviP5Shader.normalizeColorLevels(_backend.mpvColorLevels);
     final nextKey = shouldEnableShader ? '$matrixKey/$levelsKey' : 'off';
 
-    if (nextKey != _appliedDoviShaderKey) {
-      _appliedDoviShaderKey = nextKey;
+    if (nextKey != _backend.appliedDoviShaderKey) {
+      _backend.appliedDoviShaderKey = nextKey;
       final storage = widget.sourceManager.storage;
 
       if (shouldEnableShader) {
         final file = await DoviP5Shader.writeTempShaderFile(
-          colormatrix: _mpvColorMatrix,
-          colorlevels: _mpvColorLevels,
+          colormatrix: _backend.mpvColorMatrix,
+          colorlevels: _backend.mpvColorLevels,
         );
         if (_isDisposing || !mounted || seq != _loadSeq) {
           _deleteShader(file);
@@ -1735,29 +1723,34 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _togglePlayOrPause() async {
     if (_isDisposing || !mounted) return;
-    if (_localMediaChanged) return _openLocalAfterCast();
-    _liveConnectWatchdog?.cancel();
-    if (_isNativeEdrActive) {
-      try {
-        await _nativeEdrChannel.invokeMethod<void>(_isPlaying ? 'pause' : 'play');
-      } catch (e) {
-        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
-      }
-      return;
+    if (_backend.localMediaChanged && !_backend.isCastActive) {
+      return _openLocalAfterCast();
     }
-    await _player?.playOrPause();
+    _liveConnectWatchdog?.cancel();
+    switch (_backend.activeBackend) {
+      case ActivePlayerBackend.cast:
+        return _toggleCastPlayback();
+      case ActivePlayerBackend.appleEdr:
+        try {
+          await _nativeEdrChannel.invokeMethod<void>(_isPlaying ? 'pause' : 'play');
+        } catch (e) {
+          debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+        }
+      case ActivePlayerBackend.mpv:
+        await _player?.playOrPause();
+    }
   }
 
   Future<void> _seekToPosition(Duration target, {bool exact = false}) async {
     if (_isDisposing || !mounted) return;
-    if (_castDevice != null) return _seekCast(target);
-    if (_localMediaChanged) {
+    if (_backend.isCastActive) return _seekCast(target);
+    if (_backend.localMediaChanged) {
       _position = target;
       _publishProgress();
       return;
     }
     _cancelNextEpisodeCountdown();
-    if (_isNativeEdrActive) {
+    if (_backend.isAppleEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>(
           'seekTo',
@@ -1796,13 +1789,14 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _setPlaybackRate(double rate) async {
-    if (_isDisposing || !mounted) return;
+    if (_isDisposing || !mounted || _backend.isCastActive) return;
     setState(() => _speed = rate);
     await _applyPlaybackRate(rate);
   }
 
   Future<void> _applyPlaybackRate(double rate) async {
-    if (_isNativeEdrActive) {
+    if (_backend.isCastActive) return;
+    if (_backend.isAppleEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setSpeed', {'speed': rate});
       } catch (e) {
@@ -1814,12 +1808,12 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _setPlaybackVolume(double v) async {
-    if (_isDisposing || !mounted) return;
-    final clamped = _isNativeEdrActive
+    if (_isDisposing || !mounted || _backend.isCastActive) return;
+    final clamped = _backend.isAppleEdrActive
         ? v.clamp(0.0, 100.0)
         : SubtitleSupport.clampPlaybackVolume(v);
     setState(() => _volume = clamped);
-    if (_isNativeEdrActive) {
+    if (_backend.isAppleEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setVolume', {'volume': clamped});
       } catch (e) {
@@ -2198,9 +2192,9 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_iosCastBridge.available) {
       unawaited(_iosCastBridge.stopBonjourDiscovery());
     }
-    final pendingAirPlay = _airPlayStates != null && _castDevice == null;
+    final pendingAirPlay = _airPlayStates != null && !_backend.isCastActive;
     if (_airPlayStates != null) unawaited(_stopAirPlay());
-    if (pendingAirPlay || _castBusy || (_castDevice != null && _castMode.requiresForeground)) {
+    if (pendingAirPlay || _backend.castBusy || (_backend.isCastActive && _backend.castMode.requiresForeground)) {
       unawaited(_castProxy.stopLanRelay());
       unawaited(_deviceControls.setKeepScreenOn(false));
     }
@@ -2343,7 +2337,7 @@ class _PlayerPageState extends State<PlayerPage> {
       widget.sourceManager.panResolver.streamProxy;
 
   Future<void> _pickCastDevice() async {
-    if (_isResolving || _isModalSheetOpen || _castDevice != null || _castBusy) return;
+    if (_isResolving || _isModalSheetOpen || _backend.isCastActive || _backend.castBusy) return;
     var airPlay = false;
     _isModalSheetOpen = true;
     if (_airPlayStates != null) {
@@ -2399,7 +2393,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _nativeEdrTimeoutTimer?.cancel();
     _statsTimer?.cancel();
     _keyboardFocusNode.requestFocus();
-    if (_isNativeEdrActive) {
+    if (_backend.localBackendBeforeCast == ActivePlayerBackend.appleEdr) {
       await _nativeEdrChannel.invokeMethod<void>('pause');
     } else {
       await _player?.pause();
@@ -2448,20 +2442,20 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _finishAirPlay([String? message]) async {
-    if (_castDevice != null) {
+    if (_backend.isCastActive) {
       await _endCast(resumeLocal: true);
     } else {
       await _stopAirPlay();
       await _castProxy.stopLanRelay();
       if (!mounted) return;
-      setState(() => _castBusy = false);
+      setState(() => _backend.castBusy = false);
       _wakeOsd();
     }
     if (mounted && message != null) _showHudHint(message);
   }
 
   Future<void> _startAirPlay(StreamVariant current) async {
-    final first = _castDevice == null;
+    final first = !_backend.isCastActive;
     final choice = AirPlayVariantSelector.selectForAirPlay(
       widget.isLiveMode ? [current] : _variants,
       selectedIndex: widget.isLiveMode ? 0 : _selectedVariantIndex,
@@ -2486,13 +2480,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final resume = _pendingSeekMs > 0
         ? Duration(milliseconds: _pendingSeekMs)
         : _position;
-    setState(() => _castBusy = true);
+    setState(() => _backend.castBusy = true);
     unawaited(_airPlayStates?.cancel());
     var activated = false;
     Future<void> onState(AirPlayState state) async {
       if (!mounted) return;
       if (seq != _loadSeq) {
-        if (_castDevice == null) await _finishAirPlay();
+        if (!_backend.isCastActive) await _finishAirPlay();
         return;
       }
       if (state.failed || state.cancelled || (activated && !state.active)) {
@@ -2503,29 +2497,33 @@ class _PlayerPageState extends State<PlayerPage> {
       final starting = !activated;
       activated = true;
       setState(() {
-        if (_castDevice?.friendlyName != state.routeName) {
-          _castDevice = DlnaDevice(
+        if (starting || _backend.castDevice?.friendlyName != state.routeName) {
+          final device = DlnaDevice(
             friendlyName: state.routeName,
             host: '',
             port: 0,
             locationUrl: '',
             avTransportControlUrl: '',
           );
+          if (starting) {
+            _backend.enterCast(device: device, mode: mode, isAirPlay: true);
+          } else {
+            _backend.updateCastDevice(device);
+          }
         }
         if (starting) {
           if (choice.switched) {
             _selectedVariantIndex = choice.index;
             _qualityLabel = variant.label;
-            _localMediaChanged = true;
+            _backend.markLocalMediaChangedDuringCast();
           }
-          _castMessage = choice.switched ? 'AirPlay 已自动切换至 ${variant.label}' : '';
-          _castMode = mode;
+          _backend.castMessage = choice.switched ? 'AirPlay 已自动切换至 ${variant.label}' : '';
           _showOsd = false;
           _isResolving = false;
           _pendingSeekMs = 0;
-          _castBusy = false;
+          _backend.castBusy = false;
         }
-        _castPlaying = state.playing;
+        _backend.castPlaying = state.playing;
         _position = state.position;
         if (state.duration > Duration.zero) _duration = state.duration;
       });
@@ -2536,7 +2534,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (mounted && seq == _loadSeq) await _finishAirPlay('无法暂停本机播放');
         return;
       }
-      if (mounted && _isAirPlayCast && seq == _loadSeq) {
+      if (mounted && _backend.isAirPlay && seq == _loadSeq) {
         await _deviceControls.setKeepScreenOn(mode.requiresForeground);
       }
     }
@@ -2554,7 +2552,7 @@ class _PlayerPageState extends State<PlayerPage> {
         headers: mode.requiresForeground ? const {} : variant.headers,
         position: widget.isLiveMode ? Duration.zero : resume,
       );
-      if (first && mounted && !activated) setState(() => _castBusy = false);
+      if (first && mounted && !activated) setState(() => _backend.castBusy = false);
     } on Exception {
       if (mounted && (first || seq == _loadSeq)) {
         await _finishAirPlay('AirPlay 连接失败，请检查局域网或更换清晰度');
@@ -2563,8 +2561,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _castStream(DlnaDevice? device, StreamVariant variant) async {
-    if (device == null || _isAirPlayCast) return _startAirPlay(variant);
-    final first = _castDevice == null;
+    if (device == null || _backend.isAirPlay) return _startAirPlay(variant);
+    final first = !_backend.isCastActive;
     final seq = first ? ++_loadSeq : _loadSeq;
     final wasPlaying = _isPlaying;
     final mode = DlnaCastService.classifyDeliveryMode(
@@ -2577,14 +2575,13 @@ class _PlayerPageState extends State<PlayerPage> {
         : _position;
     _castPoll?.cancel();
     setState(() {
-      _castDevice = device;
-      _castMode = mode;
-      _castBusy = true;
-      _castMessage = '正在连接电视…';
+      _backend.enterCast(device: device, mode: mode);
+      _backend.castBusy = true;
+      _backend.castMessage = '正在连接电视…';
       _showOsd = false;
       _isResolving = false;
     });
-    bool current() => mounted && seq == _loadSeq && _castDevice == device;
+    bool current() => mounted && seq == _loadSeq && _backend.castDevice == device;
     try {
       if (first) await _pauseLocalForCast();
       if (!current()) return;
@@ -2606,14 +2603,14 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!current()) return;
       await _dlna.play(device);
       if (!current()) return;
-      _castPlaying = true;
+      _backend.castPlaying = true;
       _pendingSeekMs = 0;
-      _castMessage = '';
+      _backend.castMessage = '';
       if (!widget.isLiveMode && resume > const Duration(seconds: 5)) {
         await _seekCast(resume);
       }
       if (!current()) return;
-      setState(() => _castBusy = false);
+      setState(() => _backend.castBusy = false);
       _castPoll = Timer.periodic(
         const Duration(seconds: 2),
         (timer) => _pollCast(device, timer),
@@ -2628,42 +2625,46 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _pollCast(DlnaDevice device, Timer timer) async {
     if (_pollingCast || _isResolving) return;
     _pollingCast = true;
+    bool? playing;
+    String message;
+    DlnaPositionInfo? progress;
     try {
       final info = await _dlna.getTransportInfo(device);
       if (!timer.isActive) return;
-      setState(() {
-        _castPlaying = info.state == 'PLAYING' || info.state == 'TRANSITIONING';
-        _castMessage = info.state == 'STOPPED' ? '电视已停止播放' : '';
-      });
-      if (widget.isLiveMode) return;
-      final progress = await _dlna.getPositionInfo(device);
-      if (!timer.isActive || progress.relTime == 'NOT_IMPLEMENTED') return;
-      setState(() {
-        _position = progress.position;
-        if (progress.duration > Duration.zero) _duration = progress.duration;
-      });
+      playing = info.state == 'PLAYING' || info.state == 'TRANSITIONING';
+      message = info.state == 'STOPPED' ? '电视已停止播放' : '';
+      if (!widget.isLiveMode) progress = await _dlna.getPositionInfo(device);
     } on Exception {
-      if (timer.isActive) setState(() => _castMessage = '暂时无法同步电视状态');
+      message = '暂时无法同步电视状态';
     } finally {
       _pollingCast = false;
     }
+    if (!timer.isActive || !mounted) return;
+    setState(() {
+      if (playing != null) _backend.castPlaying = playing;
+      _backend.castMessage = message;
+      if (progress != null && progress.relTime != 'NOT_IMPLEMENTED') {
+        _position = progress.position;
+        if (progress.duration > Duration.zero) _duration = progress.duration;
+      }
+    });
   }
 
   Future<void> _castCommand(Future<void> Function(DlnaDevice) action) async {
-    final device = _castDevice;
+    final device = _backend.castDevice;
     if (device == null) return;
     try {
       await action(device);
     } on Exception {
-      if (mounted && device == _castDevice) {
-        setState(() => _castMessage = '电视未响应，请重试或更换线路');
+      if (mounted && device == _backend.castDevice) {
+        setState(() => _backend.castMessage = '电视未响应，请重试或更换线路');
       }
     }
   }
 
   Future<void> _seekCast(Duration target) => _castCommand((device) async {
     final seq = _loadSeq;
-    if (_isAirPlayCast) {
+    if (_backend.isAirPlay) {
       await _iosCastBridge.airPlaySeek(target);
     } else {
       await _dlna.seek(device, target);
@@ -2676,11 +2677,11 @@ class _PlayerPageState extends State<PlayerPage> {
     bool sendStop = true,
     bool exiting = false,
   }) async {
-    if (_castDevice == null) return;
+    if (!_backend.isCastActive) return;
     _castPoll?.cancel();
     ++_loadSeq;
-    setState(() => _castBusy = true);
-    if (_isAirPlayCast) {
+    setState(() => _backend.castBusy = true);
+    if (_backend.isAirPlay) {
       await _stopAirPlay();
     } else if (sendStop) {
       await _castCommand(_dlna.stop);
@@ -2689,20 +2690,18 @@ class _PlayerPageState extends State<PlayerPage> {
     await _castProxy.stopLanRelay();
     await _deviceControls.setKeepScreenOn(false);
     if (!mounted) return;
+    final restored = _backend.exitCast();
     if (exiting) {
-      _castDevice = null;
       Navigator.of(context).pop();
       return;
     }
     setState(() {
-      _castDevice = null;
       _syncErrorFocusTransition();
-      _castBusy = false;
       _isResolving = false;
       _playing.value = false;
       _showOsd = true;
     });
-    if (_localMediaChanged) {
+    if (restored.needsLocalReopen) {
       if (resumeLocal) await _openLocalAfterCast();
       return;
     }
@@ -2712,7 +2711,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (!mounted) return;
     if (resumeLocal && !_isPlaying) {
-      if (_isNativeEdrActive) {
+      if (_backend.isAppleEdrActive) {
         await _nativeEdrChannel.invokeMethod<void>('play');
       } else {
         await _player?.play();
@@ -2722,7 +2721,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _openLocalAfterCast() async {
-    _localMediaChanged = false;
+    _backend.consumeLocalMediaChanged();
     if (widget.isLiveMode) {
       await _loadCurrentLiveChannel();
     } else if (_variants.isNotEmpty) {
@@ -2734,7 +2733,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _handleBackButtonPressed() {
-    if (_castDevice != null && _castMode.requiresForeground) {
+    if (_backend.isCastActive && _backend.castMode.requiresForeground) {
       unawaited(_confirmRelayExit());
       return;
     }
@@ -2768,66 +2767,53 @@ class _PlayerPageState extends State<PlayerPage> {
     _isModalSheetOpen = false;
   }
 
-  Widget _buildCastRemote(DlnaDevice device) {
-    final busy = _castBusy || _isResolving;
-    return ColoredBox(
-      color: CupoColors.canvas,
-      child: Column(
-        children: [
-          _buildTopBar(),
-          if (busy) const LinearProgressIndicator(),
-          Expanded(
-            child: AbsorbPointer(
-              absorbing: busy,
-              child: DlnaCastRemoteView(
-                device: device,
-                mode: _castMode,
-                isAirPlay: _isAirPlayCast,
-                onSwitchAirPlayRoute: () => _castCommand((_) => _iosCastBridge.airPlayShowPicker()),
-                title: _displayTitle,
-                quality: _qualityLabel,
-                isLive: widget.isLiveMode,
-                playing: _castPlaying,
-                position: _position,
-                duration: _duration,
-                message: _isResolving
-                    ? _resolvingHint
-                    : _errorMessage.isNotEmpty
-                    ? '解析失败，请切换线路或剧集'
-                    : _castMessage,
-                onSeek: _seekCast,
-                onToggle: () => _castCommand((d) async {
-                  final play = !_castPlaying;
-                  if (_isAirPlayCast) {
-                    await (play ? _iosCastBridge.airPlayPlay() : _iosCastBridge.airPlayPause());
-                    return;
-                  }
-                  await (play ? _dlna.play(d) : _dlna.pause(d));
-                  if (mounted && d == _castDevice) {
-                    setState(() => _castPlaying = play);
-                  }
-                }),
-                onVolume: (delta) => _castCommand((d) async {
-                  final volume = await _dlna.getVolume(d);
-                  if (volume != null && mounted && d == _castDevice) {
-                    await _dlna.setVolume(d, volume + delta);
-                  }
-                }),
-                onEpisodes: _showEpisodeOrChannelDrawer,
-                onQuality: widget.isLiveMode
-                    ? _showLiveChannelDrawer
-                    : _canSwitchQualityOrRoute
-                    ? _showQualityAndRouteSheet
-                    : null,
-                onResumeLocal: () => _endCast(resumeLocal: true),
-                onStop: () => _endCast(resumeLocal: _isAirPlayCast),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Future<void> _toggleCastPlayback() => _castCommand((d) async {
+    final play = !_backend.castPlaying;
+    if (_backend.isAirPlay) {
+      await (play ? _iosCastBridge.airPlayPlay() : _iosCastBridge.airPlayPause());
+      return;
+    }
+    await (play ? _dlna.play(d) : _dlna.pause(d));
+    if (mounted && d == _backend.castDevice) {
+      setState(() => _backend.castPlaying = play);
+    }
+  });
+
+  Widget _buildCastRemote(DlnaDevice device) => PlayerCastRemoteOverlay(
+    topBar: _buildTopBar(),
+    busy: _backend.castBusy || _isResolving,
+    device: device,
+    mode: _backend.castMode,
+    isAirPlay: _backend.isAirPlay,
+    onSwitchAirPlayRoute: () => _castCommand((_) => _iosCastBridge.airPlayShowPicker()),
+    title: _displayTitle,
+    quality: _qualityLabel,
+    isLive: widget.isLiveMode,
+    playing: _backend.castPlaying,
+    position: _position,
+    duration: _duration,
+    message: _isResolving
+        ? _resolvingHint
+        : _errorMessage.isNotEmpty
+        ? '解析失败，请切换线路或剧集'
+        : _backend.castMessage,
+    onSeek: _seekCast,
+    onToggle: _toggleCastPlayback,
+    onVolume: (delta) => _castCommand((d) async {
+      final volume = await _dlna.getVolume(d);
+      if (volume != null && mounted && d == _backend.castDevice) {
+        await _dlna.setVolume(d, volume + delta);
+      }
+    }),
+    onEpisodes: _showEpisodeOrChannelDrawer,
+    onQuality: widget.isLiveMode
+        ? _showLiveChannelDrawer
+        : _canSwitchQualityOrRoute
+        ? _showQualityAndRouteSheet
+        : null,
+    onResumeLocal: () => _endCast(resumeLocal: true),
+    onStop: () => _endCast(resumeLocal: _backend.isAirPlay),
+  );
 
   Future<void> _loadCurrentMedia() async {
     if (_isDisposing || !mounted) return;
@@ -2837,9 +2823,9 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
-    if (_castDevice != null) {
+    if (_backend.isCastActive) {
       _castPoll?.cancel();
-      _localMediaChanged = true;
+      _backend.markLocalMediaChangedDuringCast();
     }
     _heldSeekMs = null;
     _appliedIntroSkipForEpisode = false;
@@ -2985,23 +2971,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _statsTimer?.cancel();
     final variant = _variants[index];
     _castPoll?.cancel();
-    _localMediaChanged = _castDevice != null;
+    _backend.beginMediaOpen();
 
     if (!isAutoFallback) {
       _retriedDirectWithoutProxy = false;
       _autoFallbackStep = 0;
     }
     _hasReceivedValidPlayback = false;
-    _nativeEdrFailed = false;
-    _doviContainer = null;
-    _doviContainerProfile = null;
-    _mpvColorMatrix = null;
-    _mpvColorLevels = null;
-    _mpvPrimaries = null;
-    _mpvGamma = null;
-    _mpvPixelFormat = null;
-    _mpvHwPixelFormat = null;
-    _appliedDoviShaderKey = null;
+    _backend.resetDoviMediaState();
     await _disposeNativeEdrPlayer();
     if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
 
@@ -3047,7 +3024,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ? ep.panFileName
         : ep?.name;
 
-    if (_castDevice case final device?) {
+    if (_backend.castDevice case final device?) {
       _activeUpstreamStreamUrl = variant.url;
       _activeUpstreamStreamHeaders = variant.headers;
       await _castStream(device, variant);
@@ -3086,8 +3063,8 @@ class _PlayerPageState extends State<PlayerPage> {
             onTimeout: () => ProxyStreamStats.empty,
           );
       if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
-      _doviContainer = probeStats.container;
-      _doviContainerProfile = probeStats.doviProfile;
+      _backend.doviContainer = probeStats.container;
+      _backend.doviContainerProfile = probeStats.doviProfile;
     }
 
     setState(() {
@@ -3417,8 +3394,8 @@ class _PlayerPageState extends State<PlayerPage> {
 
     await _releaseActiveProxy();
     if (!mounted || seq != _loadSeq) return;
-    _localMediaChanged = _castDevice != null;
-    if (_castDevice case final device?) {
+    _backend.beginMediaOpen();
+    if (_backend.castDevice case final device?) {
       await _castStream(device, StreamVariant(label: _qualityLabel, url: url, headers: lineHeaders));
       return;
     }
@@ -3555,7 +3532,7 @@ class _PlayerPageState extends State<PlayerPage> {
   // ---------------------------------------------------------------------------
 
   void _wakeOsd() {
-    if (_isScreenLocked || _castDevice != null) return;
+    if (_isScreenLocked || _backend.isCastActive) return;
     if (!_showOsd) {
       setState(() => _showOsd = true);
     }
@@ -3791,7 +3768,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _setErrorMessage(String message) {
     _errorMessage = message;
-    if (_castDevice == null) _syncErrorFocusTransition();
+    if (!_backend.isCastActive) _syncErrorFocusTransition();
   }
 
   void _syncErrorFocusTransition() {
@@ -4141,269 +4118,53 @@ class _PlayerPageState extends State<PlayerPage> {
     final activeSub = player?.state.track.subtitle;
     final effectiveSubId =
         _userDisabledSubtitles ? 'no' : (_activeSubtitleTrackId ?? activeSub?.id);
-    final isSubOffSelected = effectiveSubId == null ||
-        effectiveSubId == 'no' ||
-        effectiveSubId == 'auto';
 
     _isModalSheetOpen = true;
     try {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
-        builder: (_) => StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            Widget row(String label, List<Widget> controls) => Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(label, style: const TextStyle(color: CupoColors.textSecondary)),
-                  ...controls,
-                ],
-              ),
-            );
-
-            Widget pill(String text, VoidCallback change, {bool selected = false}) =>
-                CupoFocusPill(
-                  label: text,
-                  selected: selected,
-                  fontSize: 12.5,
-                  borderRadius: 10,
-                  backgroundColor: CupoColors.surfaceElevated,
-                  onSelect: () => setSheetState(change),
-                );
-
-            Widget delay(String label, double value, double step, ValueChanged<double> set) =>
-                row(label, [
-                  pill('-${step}s', () => set(value - step)),
-                  pill('${value.toStringAsFixed(1)}s · 归零', () => set(0)),
-                  pill('+${step}s', () => set(value + step)),
-                ]);
-
-            return SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          '音轨与字幕',
-                          style: TextStyle(
-                            color: CupoColors.textPrimary,
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (_isNativeEdrActive) ...[
-                          const SizedBox(height: 12),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: CupoColors.surfaceElevated,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: CupoColors.gold.withValues(alpha: 0.4),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  '当前为 Apple 原生 EDR 渲染模式，暂不支持内封与外挂字幕切换。',
-                                  style: TextStyle(
-                                    color: CupoColors.textPrimary,
-                                    fontSize: 12.5,
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                CupoFocusPill(
-                                  label: '切至 GPU 校色并启用完整字幕',
-                                  selected: true,
-                                  autofocus: true,
-                                  fontSize: 12.5,
-                                  borderRadius: 10,
-                                  backgroundColor: CupoColors.surface,
-                                  onSelect: () {
-                                    if (_isDisposing || !mounted) return;
-                                    Navigator.of(ctx).pop();
-                                    setState(
-                                      () => _doviPref = DoviEnginePreference.gpuShader,
-                                    );
-                                    _scheduleDoviSync();
-                                    _showHudHint('已切换至 GPU 校色并启用完整字幕');
-                                  },
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 14),
-                        const Text(
-                          '音轨',
-                          style: TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        if (audioTracks.isEmpty)
-                          const Text(
-                            '当前片源仅包含默认音轨',
-                            style: TextStyle(
-                              color: CupoColors.textMuted,
-                              fontSize: 13,
-                            ),
-                          )
-                        else
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              for (var i = 0; i < audioTracks.length; i++)
-                                CupoFocusPill(
-                                  label: _formatAudioTrackLabel(audioTracks[i]),
-                                  selected: activeAudio?.id == audioTracks[i].id,
-                                  autofocus: !_isNativeEdrActive &&
-                                      (activeAudio?.id == audioTracks[i].id ||
-                                          (i == 0 && activeAudio == null)),
-                                  fontSize: 12.5,
-                                  borderRadius: 10,
-                                  backgroundColor: CupoColors.surfaceElevated,
-                                  onSelect: () {
-                                    if (_isDisposing || !mounted) return;
-                                    _selectAudioTrackByUser(audioTracks[i]);
-                                    Navigator.of(ctx).pop();
-                                  },
-                                ),
-                            ],
-                          ),
-                        if (!_isNativeEdrActive) ...[
-                          row('声道', [
-                            for (final (mode, label) in const [
-                              ('auto-safe', '自动 (auto-safe)'),
-                              ('stereo', '立体声 2.0'),
-                            ])
-                              pill(label, () => _setAudioChannelMode(mode),
-                                  selected: _audioChannelMode == mode),
-                          ]),
-                          delay('音画同步', _audioDelaySec, 0.1, _setAudioDelay),
-                        ],
-                        row('音量增益', [
-                          pill('-10%', () => _adjustVolume(-10)),
-                          Text(
-                            '${_volume.round()}%',
-                            style: TextStyle(
-                              color: _volume > 100 ? CupoColors.gold : CupoColors.textPrimary,
-                            ),
-                          ),
-                          pill('+10%', () => _adjustVolume(10)),
-                        ]),
-                        const SizedBox(height: 18),
-                        const Text(
-                          '内封 / 外挂字幕',
-                          style: TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            CupoFocusPill(
-                              label: '关闭字幕',
-                              selected: isSubOffSelected,
-                              autofocus: !_isNativeEdrActive &&
-                                  audioTracks.isEmpty &&
-                                  isSubOffSelected,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              onSelect: () {
-                                if (_isDisposing || !mounted) return;
-                                _disableSubtitlesByUser();
-                                Navigator.of(ctx).pop();
-                              },
-                            ),
-                            for (final track in subTracks)
-                              CupoFocusPill(
-                                label: _formatSubtitleTrackLabel(track),
-                                selected: !_userDisabledSubtitles &&
-                                    effectiveSubId == track.id,
-                                autofocus: !_isNativeEdrActive &&
-                                    audioTracks.isEmpty &&
-                                    !_userDisabledSubtitles &&
-                                    effectiveSubId == track.id,
-                                fontSize: 12.5,
-                                borderRadius: 10,
-                                backgroundColor: CupoColors.surfaceElevated,
-                                onSelect: () {
-                                  if (_isDisposing || !mounted) return;
-                                  _selectSubtitleTrackByUser(track);
-                                  Navigator.of(ctx).pop();
-                                },
-                              ),
-                          ],
-                        ),
-                        if (!_isNativeEdrActive) ...[
-                          TextButton(
-                            onPressed: () async {
-                              var input = '';
-                              final value = await showDialog<String>(
-                                context: ctx,
-                                builder: (dialogCtx) => AlertDialog(
-                                  title: const Text('添加外挂字幕'),
-                                  content: TextField(
-                                    autofocus: true,
-                                    onChanged: (value) => input = value,
-                                    decoration: const InputDecoration(hintText: '字幕链接或本地绝对路径'),
-                                  ),
-                                  actions: [
-                                    TextButton(
-                                      onPressed: () => Navigator.pop(dialogCtx),
-                                      child: const Text('取消'),
-                                    ),
-                                    TextButton(
-                                      onPressed: () => Navigator.pop(dialogCtx, input),
-                                      child: const Text('挂载'),
-                                    ),
-                                  ],
-                                ),
-                              );
-                              if (value == null || !ctx.mounted) return;
-                              Navigator.pop(ctx);
-                              await _attachManualExternalSubtitle(value);
-                            },
-                            child: const Text('+ 添加外挂字幕'),
-                          ),
-                          delay('字幕偏移', _subtitleDelaySec, 0.5, _setSubtitleDelay),
-                          row('字幕字号', [
-                            for (final scale in const [0.75, 1.0, 1.25, 1.5])
-                              pill('${scale}x', () => _setSubtitleScale(scale),
-                                  selected: _subtitleScale == scale),
-                          ]),
-                          row('字幕底边', [
-                            for (final (margin, label) in const [
-                              (18.0, '低'), (36.0, '标准'), (64.0, '高'), (96.0, '更高'),
-                            ])
-                              pill(label, () => _setSubtitleBottomMargin(margin),
-                                  selected: _subtitleBottomMargin == margin),
-                          ]),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              );
+        builder: (_) => PlayerTracksSheet(
+          isAppleEdr: _backend.isAppleEdrActive,
+          audioTracks: [
+            for (final t in audioTracks) (id: t.id, label: _formatAudioTrackLabel(t)),
+          ],
+          subTracks: [
+            for (final t in subTracks) (id: t.id, label: _formatSubtitleTrackLabel(t)),
+          ],
+          activeAudioId: activeAudio?.id,
+          effectiveSubId: effectiveSubId,
+          subtitlesDisabled: _userDisabledSubtitles,
+          readSettings: () => (
+            channel: _audioChannelMode,
+            audioDelay: _audioDelaySec,
+            volume: _volume,
+            subtitleDelay: _subtitleDelaySec,
+            scale: _subtitleScale,
+            margin: _subtitleBottomMargin,
+          ),
+          onSwitchToGpu: () {
+            if (_isDisposing || !mounted) return;
+            setState(() => _doviPref = DoviEnginePreference.gpuShader);
+            _scheduleDoviSync();
+            _showHudHint('已切换至 GPU 校色并启用完整字幕');
           },
+          onAudio: (i) {
+            if (mounted && !_isDisposing) _selectAudioTrackByUser(audioTracks[i]);
+          },
+          onChannel: _setAudioChannelMode,
+          onAudioDelay: _setAudioDelay,
+          onAdjustVolume: _adjustVolume,
+          onDisableSubtitles: () {
+            if (mounted && !_isDisposing) _disableSubtitlesByUser();
+          },
+          onSubtitle: (i) {
+            if (mounted && !_isDisposing) _selectSubtitleTrackByUser(subTracks[i]);
+          },
+          onAttach: _attachManualExternalSubtitle,
+          onSubtitleDelay: _setSubtitleDelay,
+          onScale: _setSubtitleScale,
+          onMargin: _setSubtitleBottomMargin,
         ),
       );
     } finally {
@@ -4412,107 +4173,46 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Widget _skipControls(BuildContext sheetContext) {
-    final storage = widget.sourceManager.storage;
-    final key = widget.vod!.vodKey;
-    Widget pill(String label, VoidCallback save) => CupoFocusPill(
-      label: label,
-      selected: false,
-      backgroundColor: CupoColors.surfaceElevated,
-      onSelect: () {
-        save();
-        Navigator.of(sheetContext).pop();
-      },
-    );
-    return Wrap(
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        const Text('片头/片尾跳过', style: TextStyle(color: CupoColors.textSecondary)),
-        pill(
-          _introSkipSec == 0 ? '设片头' : '片头 ${formatPlaybackTime(_introSkipSec * 1000)}',
-          () {
-            setState(() => _introSkipSec = _position.inSeconds.clamp(1, 600));
-            unawaited(storage.setVodSkipSettings(key, introSec: _introSkipSec));
-            _showHudHint('片头 ${formatPlaybackTime(_introSkipSec * 1000)}');
-          },
-        ),
-        pill(
-          _outroSkipSec == 0 ? '设片尾' : '片尾 ${formatPlaybackTime(_outroSkipSec * 1000)}',
-          () {
-            if (_duration.inMilliseconds <= 0) {
-              _showHudHint('请等待视频时长加载');
-              return;
-            }
-            setState(() => _outroSkipSec = (_duration - _position).inSeconds.clamp(1, 600));
-            unawaited(storage.setVodSkipSettings(key, outroSec: _outroSkipSec));
-            _showHudHint('片尾 ${formatPlaybackTime(_outroSkipSec * 1000)}');
-          },
-        ),
-        if (_introSkipSec > 0 || _outroSkipSec > 0)
-          pill('清除', () {
-            setState(() => _introSkipSec = _outroSkipSec = 0);
-            _cancelNextEpisodeCountdown();
-            unawaited(storage.clearVodSkipSettings(key));
-            _showHudHint('已清除片头片尾设置');
-          }),
-      ],
-    );
-  }
-
   Future<void> _showSpeedSheet() async {
     if (_isModalSheetOpen) return;
     _isModalSheetOpen = true;
+    final storage = widget.sourceManager.storage;
     try {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
         isScrollControlled: true,
-        builder: (ctx) => SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '播放倍速',
-                  style: TextStyle(
-                    color: CupoColors.textPrimary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (final rate in _speedOptions)
-                      CupoFocusPill(
-                        label: '${rate}x',
-                        selected: (_speed - rate).abs() < 0.01,
-                        autofocus: (_speed - rate).abs() < 0.01,
-                        fontSize: 13,
-                        borderRadius: 10,
-                        backgroundColor: CupoColors.surfaceElevated,
-                        onSelect: () {
-                          if (!mounted) return;
-                          unawaited(_setPlaybackRate(rate));
-                          _showHudHint('倍速 ${rate}x');
-                          Navigator.of(ctx).pop();
-                        },
-                      ),
-                  ],
-                ),
-                if (!widget.isLiveMode && widget.vod != null) ...[
-                  const SizedBox(height: 12),
-                  _skipControls(ctx),
-                ],
-              ],
-            ),
-          ),
+        builder: (_) => PlayerSpeedSkipSheet(
+          speed: _speed,
+          speedOptions: _speedOptions,
+          showSkip: !widget.isLiveMode && widget.vod != null,
+          introSkipSec: _introSkipSec,
+          outroSkipSec: _outroSkipSec,
+          onRate: (rate) {
+            if (!mounted) return;
+            unawaited(_setPlaybackRate(rate));
+            _showHudHint('倍速 ${rate}x');
+          },
+          onIntro: () {
+            setState(() => _introSkipSec = _position.inSeconds.clamp(1, 600));
+            unawaited(storage.setVodSkipSettings(widget.vod!.vodKey, introSec: _introSkipSec));
+            _showHudHint('片头 ${formatPlaybackTime(_introSkipSec * 1000)}');
+          },
+          onOutro: () {
+            if (_duration.inMilliseconds <= 0) {
+              _showHudHint('请等待视频时长加载');
+              return;
+            }
+            setState(() => _outroSkipSec = (_duration - _position).inSeconds.clamp(1, 600));
+            unawaited(storage.setVodSkipSettings(widget.vod!.vodKey, outroSec: _outroSkipSec));
+            _showHudHint('片尾 ${formatPlaybackTime(_outroSkipSec * 1000)}');
+          },
+          onClear: () {
+            setState(() => _introSkipSec = _outroSkipSec = 0);
+            _cancelNextEpisodeCountdown();
+            unawaited(storage.clearVodSkipSettings(widget.vod!.vodKey));
+            _showHudHint('已清除片头片尾设置');
+          },
         ),
       );
     } finally {
@@ -4529,112 +4229,35 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _showQualityAndRouteSheet() async {
     if (!_canSwitchQualityOrRoute || _isModalSheetOpen) return;
-    final routes = widget.vod?.playSources ?? const <PlaySource>[];
-    final hasVariants = _variants.length > 1;
-    final safeRouteIndex = routes.isEmpty
-        ? 0
-        : _routeIndex.clamp(0, routes.length - 1);
+    final proxy = widget.sourceManager.panResolver.streamProxy;
+    String variantLabel(StreamVariant variant) {
+      if (!variant.useLocalProxy) return variant.label;
+      if (LocalStreamProxy.isPlaylistUrl(variant.url) || variant.isTranscoded) {
+        return '${variant.label} · 免限速代理';
+      }
+      if (variant.mirrorUrls.length > 1) return '${variant.label} · 16路加速';
+      final lanes = variant.isVip == false
+          ? proxy.effectiveNonVipConcurrencyFor(variant.url)
+          : proxy.maxConcurrency;
+      return '${variant.label} · $lanes路加速';
+    }
 
     _isModalSheetOpen = true;
     try {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
-        builder: (ctx) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-            child: SingleChildScrollView(
-              child: FocusTraversalGroup(
-                policy: OrderedTraversalPolicy(),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      '清晰度与线路切换',
-                      style: TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (hasVariants) ...[
-                      const SizedBox(height: 14),
-                      const Text(
-                        '清晰度（支持 8 路原画 / CDN 流畅秒切）',
-                        style: TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (var i = 0; i < _variants.length; i++)
-                            CupoFocusPill(
-                              key: ValueKey('player_variant_pill_$i'),
-                              label: _variants[i].useLocalProxy
-                                  ? '${_variants[i].label} · ${(LocalStreamProxy.isPlaylistUrl(_variants[i].url) || _variants[i].isTranscoded) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '${_variants[i].isVip == false ? widget.sourceManager.panResolver.streamProxy.effectiveNonVipConcurrencyFor(_variants[i].url) : widget.sourceManager.panResolver.streamProxy.maxConcurrency}路加速')}'
-                                  : _variants[i].label,
-                              selected: i == _selectedVariantIndex,
-                              autofocus: i == _selectedVariantIndex,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              onSelect: () {
-                                Navigator.of(ctx).pop();
-                                if (!mounted || i == _selectedVariantIndex) {
-                                  return;
-                                }
-                                unawaited(
-                                  _openVariantAt(i, preservePosition: true),
-                                );
-                              },
-                            ),
-                        ],
-                      ),
-                    ],
-                    if (routes.length > 1) ...[
-                      const SizedBox(height: 18),
-                      const Text(
-                        '播放线路',
-                        style: TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (var i = 0; i < routes.length; i++)
-                            CupoFocusPill(
-                              key: ValueKey('player_route_pill_$i'),
-                              label: routes[i].name,
-                              selected: i == safeRouteIndex,
-                              autofocus: !hasVariants && i == safeRouteIndex,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              onSelect: () {
-                                Navigator.of(ctx).pop();
-                                if (!mounted) return;
-                                _switchVodRoute(i);
-                              },
-                            ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
+        builder: (_) => PlayerQualityRouteSheet(
+          variants: _variants.map(variantLabel).toList(),
+          routes: [for (final route in widget.vod!.playSources) route.name],
+          selectedVariantIndex: _selectedVariantIndex,
+          routeIndex: _routeIndex,
+          onVariant: (i) {
+            if (mounted) unawaited(_openVariantAt(i, preservePosition: true));
+          },
+          onRoute: (i) {
+            if (mounted) _switchVodRoute(i);
+          },
         ),
       );
     } finally {
@@ -4700,7 +4323,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _applyAspectToUnderlyingEngines(PlayerAspectSpec spec) async {
     if (_isDisposing || !mounted) return;
-    if (_isNativeEdrActive) {
+    if (_backend.isAppleEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
           'mode': spec.appleVideoGravity,
@@ -4785,201 +4408,40 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  void _selectLiveChannel(int group, int channel, int line) {
+    _liveConnectWatchdog?.cancel();
+    _streamErrorSelfHeal.clear();
+    setState(() {
+      _liveGroupIndex = group;
+      _liveChannelIndex = channel;
+      _liveLineIndex = line;
+      _setErrorMessage('');
+    });
+    _loadCurrentLiveChannel();
+  }
+
   Future<void> _showLiveChannelDrawer() async {
     if (widget.liveGroups.isEmpty || _isLiveDrawerOpen) return;
     _isLiveDrawerOpen = true;
-    var activeGroupIdx = _liveGroupIndex.clamp(0, widget.liveGroups.length - 1);
-    final currentChannel = _currentLiveChannel;
 
     try {
       await showModalBottomSheet<void>(
         context: context,
         backgroundColor: CupoColors.surface,
         isScrollControlled: true,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            final group = widget.liveGroups[activeGroupIdx];
-            return DraggableScrollableSheet(
-              expand: false,
-              initialChildSize: 0.65,
-              maxChildSize: 0.85,
-              builder: (_, scrollCtrl) => Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '切台与换线 · ${group.name}',
-                      style: const TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (widget.liveGroups.length > 1) ...[
-                      const SizedBox(height: 10),
-                      SizedBox(
-                        height: 44,
-                        child: ListView.separated(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(vertical: 3),
-                          itemCount: widget.liveGroups.length,
-                          separatorBuilder: (_, _) => const SizedBox(width: 8),
-                          itemBuilder: (_, gIdx) {
-                            final g = widget.liveGroups[gIdx];
-                            final selected = gIdx == activeGroupIdx;
-                            return CupoFocusPill(
-                              key: ValueKey('live_drawer_group_$gIdx'),
-                              label: '${g.name} (${g.channels.length})',
-                              selected: selected,
-                              autoSelectOnFocus: false,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 7,
-                              ),
-                              onSelect: () =>
-                                  setSheetState(() => activeGroupIdx = gIdx),
-                            );
-                          },
-                        ),
-                      ),
-                    ],
-                    if (currentChannel != null &&
-                        currentChannel.urls.length > 1) ...[
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (var i = 0; i < currentChannel.urls.length; i++)
-                            CupoFocusPill(
-                              key: ValueKey('live_drawer_line_$i'),
-                              label: '线路 ${i + 1}',
-                              selected: i == _liveLineIndex,
-                              autoSelectOnFocus: false,
-                              fontSize: 12.5,
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 7,
-                              ),
-                              onSelect: () {
-                                Navigator.of(ctx).pop();
-                                if (!mounted) return;
-                                _liveConnectWatchdog?.cancel();
-                                _streamErrorSelfHeal.clear();
-                                setState(() {
-                                  _liveLineIndex = i;
-                                  _setErrorMessage('');
-                                });
-                                _loadCurrentLiveChannel();
-                              },
-                            ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                    Expanded(
-                      child: ListView.separated(
-                        controller: scrollCtrl,
-                        itemCount: group.channels.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 6),
-                        itemBuilder: (_, idx) {
-                          final ch = group.channels[idx];
-                          final selected = activeGroupIdx == _liveGroupIndex &&
-                              idx == _liveChannelIndex;
-                          return CupoFocusableBox(
-                            key: ValueKey('live_drawer_ch_${activeGroupIdx}_$idx'),
-                            autofocus: selected,
-                            onTap: () {
-                              _liveZapDebouncer.cancel();
-                              _liveConnectWatchdog?.cancel();
-                              Navigator.of(ctx).pop();
-                              if (!mounted) return;
-                              _streamErrorSelfHeal.clear();
-                              setState(() {
-                                _liveGroupIndex = activeGroupIdx;
-                                _liveChannelIndex = idx;
-                                _liveLineIndex = 0;
-                                _setErrorMessage('');
-                              });
-                              _loadCurrentLiveChannel();
-                            },
-                            builder: (_, focused, hovered) => AnimatedContainer(
-                              duration: const Duration(milliseconds: 140),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 11,
-                              ),
-                              decoration: BoxDecoration(
-                                color: selected
-                                    ? CupoColors.red.withValues(alpha: 0.24)
-                                    : (focused || hovered
-                                        ? CupoColors.surfaceElevated
-                                        : CupoColors.surfaceElevated
-                                            .withValues(alpha: 0.65)),
-                                borderRadius: BorderRadius.circular(11),
-                                border: Border.all(
-                                  color: focused
-                                      ? Colors.white
-                                      : (selected
-                                          ? CupoColors.red
-                                          : CupoColors.hairline),
-                                  width: focused ? 2.2 : 1.0,
-                                ),
-                                boxShadow: focused
-                                    ? [
-                                        BoxShadow(
-                                          color: Colors.white
-                                              .withValues(alpha: 0.22),
-                                          blurRadius: 10,
-                                        ),
-                                      ]
-                                    : const [],
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      ch.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: selected || focused
-                                            ? Colors.white
-                                            : CupoColors.textPrimary,
-                                        fontSize: 13.5,
-                                        fontWeight: selected || focused
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '${ch.urls.length} 线',
-                                    style: TextStyle(
-                                      color: focused
-                                          ? Colors.white
-                                          : CupoColors.textSecondary,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
+        builder: (_) => PlayerLiveChannelSheet(
+          liveGroups: widget.liveGroups,
+          groupIndex: _liveGroupIndex,
+          channelIndex: _liveChannelIndex,
+          lineIndex: _liveLineIndex,
+          currentChannel: _currentLiveChannel,
+          onLine: (i) {
+            if (mounted) _selectLiveChannel(_liveGroupIndex, _liveChannelIndex, i);
+          },
+          onChannel: (group, channel) {
+            if (!mounted) return;
+            _liveZapDebouncer.cancel();
+            _selectLiveChannel(group, channel, 0);
           },
         ),
       );
@@ -5003,8 +4465,8 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    final cast = _castDevice;
-    final interceptRelay = cast != null && _castMode.requiresForeground;
+    final cast = _backend.castDevice;
+    final interceptRelay = cast != null && _backend.castMode.requiresForeground;
     final screenW = MediaQuery.sizeOf(context).width;
     final errorVisible = _errorMessage.isNotEmpty;
     final isMobileTouch = CupoDeviceProfile.isMobileTouch(context);
@@ -5049,7 +4511,7 @@ class _PlayerPageState extends State<PlayerPage> {
               children: [
                 // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
                 Center(
-                  child: _isNativeEdrActive
+                  child: _backend.isAppleEdrActive
                       ? _buildNativeAppleEdrSurface()
                       : (_videoController != null
                           ? Video(
@@ -5255,244 +4717,29 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  Widget _buildErrorOverlay() {
-    final hasBackupLiveLines = (_currentLiveChannel?.urls.length ?? 0) > 1;
-    final hasLiveDrawer = widget.liveGroups.isNotEmpty;
-    final showCloudBind = _needsCloudAuth && widget.onOpenCloudSettings != null;
-    final hasVodSwitchRoute = _canSwitchQualityOrRoute;
-    final hasVodEpisodes = (_currentSource?.episodes.length ?? 0) > 1;
-    final hasMenuDrawer =
-        widget.isLiveMode ? hasLiveDrawer : (hasVodSwitchRoute || hasVodEpisodes);
-
-    final buttons = <Widget>[];
-    var assignedPrimary = false;
-    FocusNode? takePrimaryFocusNode() {
-      if (assignedPrimary) return null;
-      assignedPrimary = true;
-      return _errorPrimaryFocusNode;
-    }
-
-    if (widget.isLiveMode) {
-      if (hasBackupLiveLines) {
-        final fn = takePrimaryFocusNode();
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('live_error_next_line_btn'),
-            focusNode: fn,
-            autofocus: fn != null,
-            variant: CupoTvActionButtonVariant.primary,
-            icon: Icons.alt_route_rounded,
-            label: '切换下一线路',
-            onPressed: _switchNextLiveLineFromError,
-          ),
-        );
-      }
-      if (hasLiveDrawer) {
-        final fn = takePrimaryFocusNode();
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('live_error_drawer_btn'),
-            focusNode: fn,
-            autofocus: fn != null,
-            variant: fn != null
-                ? CupoTvActionButtonVariant.primary
-                : CupoTvActionButtonVariant.secondary,
-            icon: Icons.live_tv_rounded,
-            label: '切换线路/选台',
-            onPressed: () => unawaited(_showLiveChannelDrawer()),
-          ),
-        );
-      }
-      final retryFn = takePrimaryFocusNode();
-      buttons.add(
-        CupoTvActionButton(
-          key: const ValueKey('live_error_retry_btn'),
-          focusNode: retryFn,
-          autofocus: retryFn != null,
-          variant: retryFn != null
-              ? CupoTvActionButtonVariant.primary
-              : CupoTvActionButtonVariant.secondary,
-          icon: Icons.refresh_rounded,
-          label: '重试',
-          onPressed: _loadCurrentMedia,
-        ),
-      );
-      if (hasLiveDrawer) {
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('live_error_next_channel_btn'),
-            variant: CupoTvActionButtonVariant.secondary,
-            icon: Icons.skip_next_rounded,
-            label: '切下一频道',
-            onPressed: _switchNextLiveChannelNow,
-          ),
-        );
-      }
-      buttons.add(
-        CupoTvActionButton(
-          key: const ValueKey('live_error_back_btn'),
-          variant: CupoTvActionButtonVariant.ghost,
-          icon: Icons.arrow_back_rounded,
-          label: '返回',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      );
-    } else {
-      if (showCloudBind) {
-        final fn = takePrimaryFocusNode();
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('vod_error_cloud_bind_btn'),
-            focusNode: fn,
-            autofocus: fn != null,
-            variant: CupoTvActionButtonVariant.primary,
-            icon: Icons.qr_code_scanner_rounded,
-            label: '前往设置扫码绑定',
-            onPressed: () {
-              Navigator.of(context).pop();
-              widget.onOpenCloudSettings?.call();
-            },
-          ),
-        );
-      }
-      if (hasVodSwitchRoute) {
-        final fn = takePrimaryFocusNode();
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('vod_error_switch_route_btn'),
-            focusNode: fn,
-            autofocus: fn != null,
-            variant: fn != null
-                ? CupoTvActionButtonVariant.primary
-                : CupoTvActionButtonVariant.secondary,
-            icon: Icons.alt_route_rounded,
-            label: '切换线路',
-            onPressed: () => unawaited(_showQualityAndRouteSheet()),
-          ),
-        );
-      }
-      final retryFn = takePrimaryFocusNode();
-      buttons.add(
-        CupoTvActionButton(
-          key: const ValueKey('vod_error_retry_btn'),
-          focusNode: retryFn,
-          autofocus: retryFn != null,
-          variant: retryFn != null
-              ? CupoTvActionButtonVariant.primary
-              : CupoTvActionButtonVariant.secondary,
-          icon: Icons.refresh_rounded,
-          label: '重试',
-          onPressed: _loadCurrentMedia,
-        ),
-      );
-      if (hasVodEpisodes) {
-        buttons.add(
-          CupoTvActionButton(
-            key: const ValueKey('vod_error_episodes_btn'),
-            variant: CupoTvActionButtonVariant.secondary,
-            icon: Icons.video_library_rounded,
-            label: '选集',
-            onPressed: () => unawaited(_showEpisodeOrChannelDrawer()),
-          ),
-        );
-      }
-      buttons.add(
-        CupoTvActionButton(
-          key: const ValueKey('vod_error_back_btn'),
-          variant: CupoTvActionButtonVariant.ghost,
-          icon: Icons.arrow_back_rounded,
-          label: '返回',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-      );
-    }
-
-    return Positioned.fill(
-      child: ColoredBox(
-        color: Colors.black.withValues(alpha: 0.56),
-        child: FocusScope(
-          node: _errorScopeNode,
-          autofocus: true,
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(20),
-              child: Container(
-                key: const ValueKey('player_error_card'),
-                constraints: const BoxConstraints(maxWidth: 520),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 22,
-                ),
-                decoration: BoxDecoration(
-                  color: CupoColors.surface.withValues(alpha: 0.97),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: CupoColors.hairlineStrong),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.65),
-                      blurRadius: 28,
-                      offset: const Offset(0, 12),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      _needsCloudAuth
-                          ? Icons.cloud_off_rounded
-                          : Icons.error_outline_rounded,
-                      color: _needsCloudAuth ? CupoColors.gold : CupoColors.red,
-                      size: 38,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      _errorMessage,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 14,
-                        height: 1.5,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    FocusTraversalGroup(
-                      policy: OrderedTraversalPolicy(),
-                      child: Wrap(
-                        spacing: 12,
-                        runSpacing: 10,
-                        alignment: WrapAlignment.center,
-                        children: [
-                          for (var i = 0; i < buttons.length; i++)
-                            FocusTraversalOrder(
-                              order: NumericFocusOrder(i.toDouble()),
-                              child: buttons[i],
-                            ),
-                        ],
-                      ),
-                    ),
-                    if (hasMenuDrawer) ...[
-                      const SizedBox(height: 14),
-                      Text(
-                        widget.isLiveMode
-                            ? '遥控器方向键切换操作 · 菜单键快速打开切台/换线列表'
-                            : '遥控器方向键切换操作 · 菜单键快速打开换源/选集',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: CupoColors.textMuted,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildErrorOverlay() => PlayerErrorOverlay(
+    isLiveMode: widget.isLiveMode,
+    errorMessage: _errorMessage,
+    needsCloudAuth: _needsCloudAuth,
+    hasBackupLiveLines: (_currentLiveChannel?.urls.length ?? 0) > 1,
+    hasLiveDrawer: widget.liveGroups.isNotEmpty,
+    showCloudBind: _needsCloudAuth && widget.onOpenCloudSettings != null,
+    hasVodSwitchRoute: _canSwitchQualityOrRoute,
+    hasVodEpisodes: (_currentSource?.episodes.length ?? 0) > 1,
+    errorScopeNode: _errorScopeNode,
+    errorPrimaryFocusNode: _errorPrimaryFocusNode,
+    onNextLine: _switchNextLiveLineFromError,
+    onLiveDrawer: _showLiveChannelDrawer,
+    onRetry: _loadCurrentMedia,
+    onNextChannel: _switchNextLiveChannelNow,
+    onBack: () => Navigator.of(context).pop(),
+    onCloudBind: () {
+      Navigator.of(context).pop();
+      widget.onOpenCloudSettings?.call();
+    },
+    onSwitchRoute: _showQualityAndRouteSheet,
+    onEpisodes: _showEpisodeOrChannelDrawer,
+  );
 
   void _toggleUnlockButton() {
     _lockOverlayTimer?.cancel();
@@ -5519,71 +4766,19 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Widget _buildLockButton() {
-    final visible = _isScreenLocked ? _showLockOverlayButton : _showOsd;
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: SafeArea(
-        minimum: const EdgeInsets.only(left: 12),
-        child: IgnorePointer(
-          ignoring: !visible,
-          child: AnimatedOpacity(
-            opacity: visible ? 1 : 0,
-            duration: const Duration(milliseconds: 180),
-            child: IconButton(
-              key: Key(_isScreenLocked ? 'player_unlock_btn' : 'player_lock_btn'),
-              tooltip: _isScreenLocked ? '解锁' : '锁屏',
-              style: IconButton.styleFrom(backgroundColor: Colors.black54),
-              icon: Icon(
-                _isScreenLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
-                color: Colors.white,
-                size: 20,
-              ),
-              onPressed: _toggleScreenLock,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildLockButton() => PlayerScreenLockButton(
+    locked: _isScreenLocked,
+    visible: _isScreenLocked ? _showLockOverlayButton : _showOsd,
+    onToggle: _toggleScreenLock,
+  );
 
-  Widget _buildNextEpisodeCountdown() {
-    final nextEp = _currentSource!.episodes[_episodeIndex + 1];
-    return SafeArea(
-      minimum: EdgeInsets.fromLTRB(12, 8, 16, _showOsd ? 132 : 16),
-      child: Align(
-        alignment: Alignment.bottomRight,
-        child: Material(
-          color: const Color(0xDC161923),
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.only(left: 12, right: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Flexible(
-                  child: Text(
-                    '${_nextEpisodeCountdownSec}s 后播放下一集：${nextEp.name}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, color: Colors.white),
-                  ),
-                ),
-                TextButton(
-                  onPressed: () => _playEpisode(_episodeIndex + 1),
-                  child: const Text('立即播放', style: TextStyle(color: CupoColors.gold)),
-                ),
-                TextButton(
-                  onPressed: _cancelNextEpisodeCountdown,
-                  child: const Text('取消', style: TextStyle(color: Colors.white)),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildNextEpisodeCountdown() => PlayerNextEpisodeCountdown(
+    seconds: _nextEpisodeCountdownSec,
+    episodeName: _currentSource!.episodes[_episodeIndex + 1].name,
+    showOsd: _showOsd,
+    onPlay: () => _playEpisode(_episodeIndex + 1),
+    onCancel: _cancelNextEpisodeCountdown,
+  );
 
   Widget _osdIconButton({
     Key? key,

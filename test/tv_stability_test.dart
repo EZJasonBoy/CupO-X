@@ -115,6 +115,7 @@ void main() {
   test('device caps apply until a known non-VIP or measured slow stream boosts',
       () => HttpOverrides.runWithHttpOverrides(() async {
     const size = 128 * 1024;
+    var now = DateTime(2026, 12, 1, 12);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     server.listen((request) async {
@@ -126,7 +127,7 @@ void main() {
       response.headers.set('Content-Range', 'bytes 0-$end/$size');
       response.contentLength = end + 1;
       if (end + 1 == size) {
-        await Future<void>.delayed(const Duration(milliseconds: 360));
+        now = now.add(const Duration(milliseconds: 360));
       }
       response.add(Uint8List(end + 1));
       await response.close();
@@ -149,7 +150,7 @@ void main() {
       final proxy = enabled
           ? LocalStreamProxy(
               isDesktopOverride: desktop,
-              clock: () => DateTime(2026, 12, 1, 12),
+              clock: () => now,
               maxMemoryBytes: profile.maxMemoryBytes,
               chunkSize: profile.chunkSize,
               maxConcurrency: profile.maxConcurrency,
@@ -159,7 +160,11 @@ void main() {
               quarkNonVipPeakConcurrency: profile.quarkNonVipPeakConcurrency,
               allowAdaptiveBoost: true,
             )
-          : LocalStreamProxy(isDesktopOverride: desktop, allowAdaptiveBoost: false);
+          : LocalStreamProxy(
+              isDesktopOverride: desktop,
+              clock: () => now,
+              allowAdaptiveBoost: false,
+            );
       addTearDown(proxy.dispose);
       Future<Uri> register(bool? vip, {bool quark = false}) => proxy.registerStream(
         upstreamUrl: 'http://127.0.0.1:${server.port}/movie.mp4',

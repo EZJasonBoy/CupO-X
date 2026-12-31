@@ -661,6 +661,259 @@ class SearchPageState extends State<SearchPage> {
     return _buildStandardSearchLayout(context);
   }
 
+  KeyEventResult _handleTvSearchEdge(
+    KeyEvent event, {
+    required bool left,
+    required bool top,
+  }) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (left && event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      _focusTvKeyboard();
+      return KeyEventResult.handled;
+    }
+    return top && event.logicalKey == LogicalKeyboardKey.arrowUp
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
+  }
+
+  List<Widget> _buildSuggestionsSection({required bool isTv}) => [
+    if (!isTv) const SizedBox(height: 10),
+    Row(
+      children: [
+        const Icon(
+          Icons.auto_awesome_rounded,
+          size: 14,
+          color: CupoColors.gold,
+        ),
+        const SizedBox(width: 6),
+        Text(
+          isTv
+              ? '猜你想搜 · 遥控器点选中文片名直搜'
+              : _activeKeyword.isNotEmpty &&
+                    PinyinSuggestService.isPinyinInitialQuery(_activeKeyword)
+              ? '猜你想搜（点选中文片名直搜）'
+              : '拼音首字母联想',
+          style: TextStyle(
+            color: CupoColors.textSecondary,
+            fontSize: isTv ? 12.5 : 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        if (_isSuggesting) ...[
+          const SizedBox(width: 8),
+          const SizedBox(
+            width: 11,
+            height: 11,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.6,
+              color: CupoColors.gold,
+            ),
+          ),
+        ],
+      ],
+    ),
+    if (_suggestions.isNotEmpty) ...[
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final (i, title) in _suggestions.indexed)
+            CupoFocusPill(
+              key: ValueKey('search_suggest_$title'),
+              focusNode: isTv && i == 0 ? _firstSuggestionFocusNode : null,
+              label: title,
+              selected: false,
+              autoSelectOnFocus: false,
+              fontSize: isTv ? 13 : 12.5,
+              padding: EdgeInsets.symmetric(
+                horizontal: isTv ? 13 : 12,
+                vertical: 7,
+              ),
+              borderRadius: 10,
+              backgroundColor: CupoColors.surfaceElevated,
+              leading: const Icon(
+                Icons.movie_filter_rounded,
+                size: 13,
+                color: CupoColors.gold,
+              ),
+              onKeyEvent: isTv
+                  ? (_, event) =>
+                        _handleTvSearchEdge(event, left: i == 0, top: true)
+                  : null,
+              onSelect: () => _selectSuggestion(title),
+            ),
+        ],
+      ),
+    ],
+    if (isTv) const SizedBox(height: 12),
+  ];
+
+  List<Widget> _buildHistorySection({
+    required bool isTv,
+    required List<String> history,
+    required bool showSuggestions,
+  }) => [
+    if (!isTv) const SizedBox(height: 10),
+    Row(
+      children: [
+        Text(
+          '历史搜索',
+          style: TextStyle(
+            color: CupoColors.textSecondary,
+            fontSize: isTv ? 12.5 : 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        if (!isTv) ...[
+          const Spacer(),
+          TextButton(
+            onPressed: () async {
+              await widget.sourceManager.storage.clearSearchHistory();
+              if (mounted) setState(() {});
+            },
+            child: const Text(
+              '清空',
+              style: TextStyle(color: CupoColors.textMuted, fontSize: 12),
+            ),
+          ),
+        ],
+      ],
+    ),
+    if (isTv) const SizedBox(height: 8),
+    Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final (i, kw) in history.take(isTv ? 12 : 16).indexed)
+          CupoFocusPill(
+            focusNode: isTv && i == 0 ? _firstHistoryFocusNode : null,
+            onKeyEvent: isTv
+                ? (_, event) => _handleTvSearchEdge(
+                    event,
+                    left: i == 0,
+                    top: !showSuggestions,
+                  )
+                : null,
+            key: ValueKey('search_hist_$kw'),
+            label: kw,
+            selected: false,
+            autoSelectOnFocus: false,
+            fontSize: 12.5,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            borderRadius: 10,
+            trailing: isTv
+                ? null
+                : GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () async {
+                      await widget.sourceManager.storage.removeSearchHistory(
+                        kw,
+                      );
+                      if (mounted) setState(() {});
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: CupoColors.textMuted,
+                      ),
+                    ),
+                  ),
+            onSelect: () {
+              _controller.text = kw;
+              _startSearch(
+                kw,
+                focusFirstResultOnArrive: isTv,
+                recordHistory: true,
+              );
+            },
+          ),
+      ],
+    ),
+    if (isTv) const SizedBox(height: 12),
+  ];
+
+  Widget _buildSearchStatusRow({required bool isTv}) {
+    final prefix = isTv ? '「$_activeKeyword」· ' : '';
+    return Row(
+      children: [
+        if (_isSearching) ...[
+          const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: CupoColors.red,
+            ),
+          ),
+          const SizedBox(width: 8),
+        ],
+        Text(
+          '$prefix已聚合 $_totalResultCount 条 · ${_bySite.length} 站',
+          style: const TextStyle(
+            color: CupoColors.textSecondary,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildResultGridSliver({
+    required bool isTv,
+    required int columns,
+    required int resultCount,
+    required EdgeInsets padding,
+    bool isWide = false,
+    bool showSuggestions = false,
+    bool showHistory = false,
+  }) => SliverPadding(
+    padding: padding,
+    sliver: SliverGrid(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: columns,
+        mainAxisSpacing: isTv ? 16 : 18,
+        crossAxisSpacing: isTv
+            ? 14
+            : isWide
+            ? 16
+            : 12,
+        childAspectRatio: 0.56,
+      ),
+      delegate: SliverChildBuilderDelegate((_, idx) {
+        final (chunk, item) = _resultAt(idx);
+        final isLeftCol = idx % columns == 0;
+        final isTopRowWithoutHeader =
+            idx < columns &&
+            !showSuggestions &&
+            !showHistory &&
+            _bySite.isEmpty;
+        return PosterCard(
+          focusNode: idx == 0 ? _firstResultFocusNode : null,
+          title: item.title,
+          posterUrl: item.posterUrl,
+          remarks: item.remarks,
+          score: item.score,
+          siteBadge: item.siteName,
+          playSources: item.playSources,
+          isPanSource: chunk.isPanSite,
+          onPosterInvalid: _handlePosterInvalid,
+          onKeyEvent: isTv
+              ? (_, event) => _handleTvSearchEdge(
+                  event,
+                  left: isLeftCol,
+                  top: isTopRowWithoutHeader,
+                )
+              : null,
+          onTap: () => widget.onOpenDetail(item),
+        );
+      }, childCount: resultCount),
+    ),
+  );
+
   Widget _buildTvSearchLayout(BuildContext context) {
     final mediaSize = MediaQuery.sizeOf(context);
     final viewPadding = MediaQuery.paddingOf(context);
@@ -882,179 +1135,16 @@ class SearchPageState extends State<SearchPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (showSuggestions) ...[
-                        Row(
-                          children: [
-                            const Icon(
-                              Icons.auto_awesome_rounded,
-                              size: 14,
-                              color: CupoColors.gold,
-                            ),
-                            const SizedBox(width: 6),
-                            const Text(
-                              '猜你想搜 · 遥控器点选中文片名直搜',
-                              style: TextStyle(
-                                color: CupoColors.textSecondary,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            if (_isSuggesting) ...[
-                              const SizedBox(width: 8),
-                              const SizedBox(
-                                width: 11,
-                                height: 11,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.6,
-                                  color: CupoColors.gold,
-                                ),
-                              ),
-                            ],
-                          ],
+                      if (showSuggestions)
+                        ..._buildSuggestionsSection(isTv: true),
+                      if (showHistory)
+                        ..._buildHistorySection(
+                          isTv: true,
+                          history: history,
+                          showSuggestions: showSuggestions,
                         ),
-                        if (_suggestions.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              for (var i = 0; i < _suggestions.length; i++)
-                                CupoFocusPill(
-                                  key: ValueKey(
-                                    'search_suggest_${_suggestions[i]}',
-                                  ),
-                                  focusNode: i == 0
-                                      ? _firstSuggestionFocusNode
-                                      : null,
-                                  label: _suggestions[i],
-                                  selected: false,
-                                  autoSelectOnFocus: false,
-                                  fontSize: 13,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 13,
-                                    vertical: 7,
-                                  ),
-                                  borderRadius: 10,
-                                  backgroundColor: CupoColors.surfaceElevated,
-                                  leading: const Icon(
-                                    Icons.movie_filter_rounded,
-                                    size: 13,
-                                    color: CupoColors.gold,
-                                  ),
-                                  onKeyEvent: (_, event) {
-                                    if (event is! KeyDownEvent) {
-                                      return KeyEventResult.ignored;
-                                    }
-                                    if (event.logicalKey ==
-                                        LogicalKeyboardKey.arrowUp) {
-                                      return KeyEventResult.handled;
-                                    }
-                                    if (i == 0 &&
-                                        event.logicalKey ==
-                                            LogicalKeyboardKey.arrowLeft) {
-                                      _focusTvKeyboard();
-                                      return KeyEventResult.handled;
-                                    }
-                                    return KeyEventResult.ignored;
-                                  },
-                                  onSelect: () =>
-                                      _selectSuggestion(_suggestions[i]),
-                                ),
-                            ],
-                          ),
-                        ],
-                        const SizedBox(height: 12),
-                      ],
-
-                      if (showHistory) ...[
-                        const Text(
-                          '历史搜索',
-                          style: TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (var i = 0;
-                                i < history.take(12).length;
-                                i++) ...[
-                              () {
-                                final kw = history[i];
-                                return CupoFocusPill(
-                                  key: ValueKey('search_hist_$kw'),
-                                  focusNode:
-                                      i == 0 ? _firstHistoryFocusNode : null,
-                                  label: kw,
-                                  selected: false,
-                                  autoSelectOnFocus: false,
-                                  fontSize: 12.5,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 7,
-                                  ),
-                                  borderRadius: 10,
-                                  onKeyEvent: (_, event) {
-                                    if (event is! KeyDownEvent) {
-                                      return KeyEventResult.ignored;
-                                    }
-                                    if (!showSuggestions &&
-                                        event.logicalKey ==
-                                            LogicalKeyboardKey.arrowUp) {
-                                      return KeyEventResult.handled;
-                                    }
-                                    if (i == 0 &&
-                                        event.logicalKey ==
-                                            LogicalKeyboardKey.arrowLeft) {
-                                      _focusTvKeyboard();
-                                      return KeyEventResult.handled;
-                                    }
-                                    return KeyEventResult.ignored;
-                                  },
-                                  onSelect: () {
-                                    _controller.text = kw;
-                                    _startSearch(
-                                      kw,
-                                      focusFirstResultOnArrive: true,
-                                      recordHistory: true,
-                                    );
-                                  },
-                                );
-                              }(),
-                            ],
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-
                       if (_activeKeyword.isNotEmpty) ...[
-                        Row(
-                          children: [
-                            if (_isSearching) ...[
-                              const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: CupoColors.red,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Text(
-                              '「$_activeKeyword」· 已聚合 $_totalResultCount 条 · ${_bySite.length} 站',
-                              style: const TextStyle(
-                                color: CupoColors.textSecondary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
+                        _buildSearchStatusRow(isTv: true),
                         const SizedBox(height: 8),
                       ],
                     ],
@@ -1137,56 +1227,13 @@ class SearchPageState extends State<SearchPage> {
                     ),
                   )
                 else
-                  SliverPadding(
+                  _buildResultGridSliver(
+                    isTv: true,
+                    columns: columns,
+                    resultCount: resultCount,
+                    showSuggestions: showSuggestions,
+                    showHistory: showHistory,
                     padding: const EdgeInsets.only(top: 12, bottom: 28),
-                    sliver: SliverGrid(
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: columns,
-                        mainAxisSpacing: 16,
-                        crossAxisSpacing: 14,
-                        childAspectRatio: 0.56,
-                      ),
-                      delegate: SliverChildBuilderDelegate(
-                        (_, idx) {
-                          final (chunk, item) = _resultAt(idx);
-                          final isLeftCol = idx % columns == 0;
-                          final isTopRowWithoutHeader = idx < columns &&
-                              !showSuggestions &&
-                              !showHistory &&
-                              _bySite.isEmpty;
-                          return PosterCard(
-                            focusNode: idx == 0 ? _firstResultFocusNode : null,
-                            title: item.title,
-                            posterUrl: item.posterUrl,
-                            remarks: item.remarks,
-                            score: item.score,
-                            siteBadge: item.siteName,
-                            playSources: item.playSources,
-                            isPanSource: chunk.isPanSite,
-                            onPosterInvalid: _handlePosterInvalid,
-                            onKeyEvent: (_, event) {
-                              if (event is! KeyDownEvent) {
-                                return KeyEventResult.ignored;
-                              }
-                              if (isLeftCol &&
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.arrowLeft) {
-                                _focusTvKeyboard();
-                                return KeyEventResult.handled;
-                              }
-                              if (isTopRowWithoutHeader &&
-                                  event.logicalKey ==
-                                      LogicalKeyboardKey.arrowUp) {
-                                return KeyEventResult.handled;
-                              }
-                              return KeyEventResult.ignored;
-                            },
-                            onTap: () => widget.onOpenDetail(item),
-                          );
-                        },
-                        childCount: resultCount,
-                      ),
-                    ),
                   ),
               ],
             ),
@@ -1272,170 +1319,17 @@ class SearchPageState extends State<SearchPage> {
                   ),
 
                   // Pinyin-initial live suggestions
-                  if (_isSuggesting || _suggestions.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.auto_awesome_rounded,
-                          size: 14,
-                          color: CupoColors.gold,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          _activeKeyword.isNotEmpty &&
-                                  PinyinSuggestService.isPinyinInitialQuery(
-                                    _activeKeyword,
-                                  )
-                              ? '猜你想搜（点选中文片名直搜）'
-                              : '拼音首字母联想',
-                          style: const TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (_isSuggesting) ...[
-                          const SizedBox(width: 8),
-                          const SizedBox(
-                            width: 11,
-                            height: 11,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.6,
-                              color: CupoColors.gold,
-                            ),
-                          ),
-                        ],
-                      ],
+                  if (_isSuggesting || _suggestions.isNotEmpty)
+                    ..._buildSuggestionsSection(isTv: false),
+                  if (showHistory)
+                    ..._buildHistorySection(
+                      isTv: false,
+                      history: history,
+                      showSuggestions: false,
                     ),
-                    if (_suggestions.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (final title in _suggestions)
-                            CupoFocusPill(
-                              key: ValueKey('search_suggest_$title'),
-                              label: title,
-                              selected: false,
-                              autoSelectOnFocus: false,
-                              fontSize: 12.5,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 7,
-                              ),
-                              borderRadius: 10,
-                              backgroundColor: CupoColors.surfaceElevated,
-                              leading: const Icon(
-                                Icons.movie_filter_rounded,
-                                size: 13,
-                                color: CupoColors.gold,
-                              ),
-                              onSelect: () => _selectSuggestion(title),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ],
-
-                  // Search history pills (auto-hidden when searching or showing results)
-                  if (showHistory) ...[
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        const Text(
-                          '历史搜索',
-                          style: TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const Spacer(),
-                        TextButton(
-                          onPressed: () async {
-                            await widget.sourceManager.storage
-                                .clearSearchHistory();
-                            if (mounted) setState(() {});
-                          },
-                          child: const Text(
-                            '清空',
-                            style: TextStyle(
-                              color: CupoColors.textMuted,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final kw in history.take(16))
-                          CupoFocusPill(
-                            key: ValueKey('search_hist_$kw'),
-                            label: kw,
-                            selected: false,
-                            autoSelectOnFocus: false,
-                            fontSize: 12.5,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 7,
-                            ),
-                            borderRadius: 10,
-                            trailing: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () async {
-                                await widget.sourceManager.storage
-                                    .removeSearchHistory(kw);
-                                if (mounted) setState(() {});
-                              },
-                              child: const Padding(
-                                padding: EdgeInsets.all(2),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 14,
-                                  color: CupoColors.textMuted,
-                                ),
-                              ),
-                            ),
-                            onSelect: () {
-                              _controller.text = kw;
-                              _startSearch(kw);
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-
-                  // Search aggregation status line
                   if (_activeKeyword.isNotEmpty) ...[
                     const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        if (_isSearching) ...[
-                          const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: CupoColors.red,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        Text(
-                          '已聚合 $_totalResultCount 条 · ${_bySite.length} 站',
-                          style: const TextStyle(
-                            color: CupoColors.textSecondary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
+                    _buildSearchStatusRow(isTv: false),
                   ],
                   SizedBox(height: _bySite.isNotEmpty ? 6 : 12),
                 ],
@@ -1521,38 +1415,16 @@ class SearchPageState extends State<SearchPage> {
               ),
             )
           else
-            SliverPadding(
+            _buildResultGridSliver(
+              isTv: false,
+              columns: columns,
+              resultCount: resultCount,
+              isWide: isWide,
               padding: EdgeInsets.fromLTRB(
                 hPad,
                 12,
                 hPad + viewPadding.right,
                 32 + viewPadding.bottom,
-              ),
-              sliver: SliverGrid(
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: columns,
-                  mainAxisSpacing: 18,
-                  crossAxisSpacing: isWide ? 16 : 12,
-                  childAspectRatio: 0.56,
-                ),
-                delegate: SliverChildBuilderDelegate(
-                  (_, idx) {
-                    final (chunk, item) = _resultAt(idx);
-                    return PosterCard(
-                      focusNode: idx == 0 ? _firstResultFocusNode : null,
-                      title: item.title,
-                      posterUrl: item.posterUrl,
-                      remarks: item.remarks,
-                      score: item.score,
-                      siteBadge: item.siteName,
-                      playSources: item.playSources,
-                      isPanSource: chunk.isPanSite,
-                      onPosterInvalid: _handlePosterInvalid,
-                      onTap: () => widget.onOpenDetail(item),
-                    );
-                  },
-                  childCount: resultCount,
-                ),
               ),
             ),
         ],

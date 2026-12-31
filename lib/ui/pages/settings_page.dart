@@ -67,7 +67,6 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _subUrlController = TextEditingController();
   final TextEditingController _tmdbController = TextEditingController();
-  final FocusNode _settingsRootFocus = FocusNode(debugLabel: 'SettingsRoot');
 
   String _persistedSubscriptionUrl = '';
   bool _isImporting = false;
@@ -93,47 +92,15 @@ class _SettingsPageState extends State<SettingsPage> {
     }
     widget.sourceManager.addListener(_onManagerChanged);
     widget.sourceManager.updateService.addListener(_onManagerChanged);
-    FocusManager.instance.addListener(_onGlobalFocusChanged);
   }
 
   @override
   void dispose() {
-    FocusManager.instance.removeListener(_onGlobalFocusChanged);
     widget.sourceManager.updateService.removeListener(_onManagerChanged);
     widget.sourceManager.removeListener(_onManagerChanged);
-    _settingsRootFocus.dispose();
     _subUrlController.dispose();
     _tmdbController.dispose();
     super.dispose();
-  }
-
-  void _onGlobalFocusChanged() {
-    if (!mounted) return;
-    final primary = FocusManager.instance.primaryFocus;
-    if (primary == null || primary.context == null) return;
-    var cur = primary.parent;
-    var insideSettings = false;
-    while (cur != null) {
-      if (cur == _settingsRootFocus) {
-        insideSettings = true;
-        break;
-      }
-      cur = cur.parent;
-    }
-    if (!insideSettings) return;
-    if (!CupoFocusNavigationTracker.isRecentDirectionalNavigation) return;
-    final ctx = primary.context!;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !ctx.mounted) return;
-      if (Scrollable.maybeOf(ctx) != null) {
-        Scrollable.ensureVisible(
-          ctx,
-          alignment: 0.35,
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-        );
-      }
-    });
   }
 
   void _onManagerChanged() {
@@ -636,10 +603,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final quarkBound = initialized && storage.quarkCookie.trim().isNotEmpty;
     final viewPadding = MediaQuery.paddingOf(context);
 
-    return Focus(
-      focusNode: _settingsRootFocus,
-      canRequestFocus: false,
-      skipTraversal: true,
+    return FocusTraversalGroup(
+      policy: CupoSmoothFocusTraversalPolicy(),
       child: SingleChildScrollView(
         padding: EdgeInsets.fromLTRB(
           isWide ? 36 : 16,
