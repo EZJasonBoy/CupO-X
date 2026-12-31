@@ -151,8 +151,32 @@ class _PlayerPageState extends State<PlayerPage> {
       _isAndroid && _androidVideoOutputMode == MpvNativeConfig.androidVoMediacodecEmbed;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
+  final _osdBackFocusNode = FocusNode(debugLabel: 'PlayerOsdBack');
+  final _osdRotateFocusNode = FocusNode(debugLabel: 'PlayerOsdRotate');
+  final _osdCastFocusNode = FocusNode(debugLabel: 'PlayerOsdCast');
+  final _osdTopQualityFocusNode = FocusNode(debugLabel: 'PlayerOsdTopQuality');
   final _osdPrimaryFocusNode = FocusNode(debugLabel: 'PlayerOsdPlayPause');
-  final FocusNode _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
+  final _osdNextFocusNode = FocusNode(debugLabel: 'PlayerOsdNext');
+  final _osdMuteFocusNode = FocusNode(debugLabel: 'PlayerOsdMute');
+  final _osdQualityFocusNode = FocusNode(debugLabel: 'PlayerOsdQuality');
+  final _osdSpeedFocusNode = FocusNode(debugLabel: 'PlayerOsdSpeed');
+  final _osdDoviFocusNode = FocusNode(debugLabel: 'PlayerOsdDovi');
+  final _osdTracksFocusNode = FocusNode(debugLabel: 'PlayerOsdTracks');
+  final _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
+  final _osdDrawerFocusNode = FocusNode(debugLabel: 'PlayerOsdDrawer');
+  final _osdFullscreenFocusNode = FocusNode(debugLabel: 'PlayerOsdFullscreen');
+
+  late final _osdTop = [
+    _osdBackFocusNode, _osdRotateFocusNode, _osdCastFocusNode,
+    _osdTopQualityFocusNode,
+  ];
+  late final _osdBottom = [
+    _osdPrimaryFocusNode, _osdNextFocusNode, _osdMuteFocusNode,
+    _osdQualityFocusNode, _osdSpeedFocusNode, _osdDoviFocusNode,
+    _osdTracksFocusNode, _osdAspectFocusNode, _osdDrawerFocusNode,
+    _osdFullscreenFocusNode,
+  ];
+  FocusNode? _lastBottomFocus;
   final FocusScopeNode _errorScopeNode =
       FocusScopeNode(debugLabel: 'PlayerErrorScope');
   final FocusNode _errorPrimaryFocusNode =
@@ -2210,8 +2234,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _playing.dispose();
     _errorPrimaryFocusNode.dispose();
     _errorScopeNode.dispose();
-    _osdPrimaryFocusNode.dispose();
-    _osdAspectFocusNode.dispose();
+    for (final node in _osdTop.followedBy(_osdBottom)) {
+      node.dispose();
+    }
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
     if (_isDesktop && _enteredDesktopFullscreen) {
@@ -3556,6 +3581,54 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  VoidCallback _osdAction(VoidCallback action) => () {
+    _scheduleOsdAutoHide();
+    action();
+  };
+
+  bool _availableOsdButton(FocusNode node) =>
+      node.context?.mounted == true && node.canRequestFocus;
+
+  KeyEventResult _handleOsdKey(FocusNode _, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    final left = key == LogicalKeyboardKey.arrowLeft;
+    final right = key == LogicalKeyboardKey.arrowRight;
+    final up = key == LogicalKeyboardKey.arrowUp;
+    final down = key == LogicalKeyboardKey.arrowDown;
+    if (!left && !right && !up && !down) return KeyEventResult.ignored;
+
+    final current = FocusManager.instance.primaryFocus!;
+    final onTop = _osdTop.contains(current);
+    // Use only mounted buttons. Layout gaps and nested scroll views do not
+    // affect row order, and desktop sliders retain native keyboard controls.
+    final row = (onTop ? _osdTop : _osdBottom).where(_availableOsdButton).toList();
+    final index = row.indexOf(current);
+    if (index < 0) return KeyEventResult.ignored;
+
+    _scheduleOsdAutoHide();
+    if (left || right) {
+      final next = index + (right ? 1 : -1);
+      if (next >= 0 && next < row.length) row[next].requestFocus();
+    } else if (up && onTop) {
+      _hideOsdAndRestoreFocus();
+    } else if (up || onTop) {
+      if (up) _lastBottomFocus = current;
+      final previous = _lastBottomFocus;
+      if (down && previous != null && _availableOsdButton(previous)) {
+        previous.requestFocus();
+      } else {
+        final x = current.rect.center.dx;
+        final targets = (up ? _osdTop : _osdBottom).where(_availableOsdButton);
+        targets.reduce((a, b) => (a.rect.center.dx - x).abs() <=
+            (b.rect.center.dx - x).abs() ? a : b).requestFocus();
+      }
+    }
+    return KeyEventResult.handled;
+  }
+
   void _focusVodOsd() {
     if (_showOsd) {
       _osdPrimaryFocusNode.requestFocus();
@@ -3588,7 +3661,8 @@ class _PlayerPageState extends State<PlayerPage> {
         : const Duration(milliseconds: 3500);
     _osdTimer = Timer(delay, () {
       if (!mounted) return;
-      if (_isPlaying && !_isDraggingSlider && _errorMessage.isEmpty) {
+      if (_isPlaying && !_isDraggingSlider && _errorMessage.isEmpty &&
+          !_isModalSheetOpen && !_isLiveDrawerOpen) {
         setState(() => _showOsd = false);
         if (_keyboardFocusNode.canRequestFocus && !_isLiveDrawerOpen) {
           _keyboardFocusNode.requestFocus();
@@ -3707,7 +3781,8 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_errorMessage.isNotEmpty) {
         _focusErrorPrimaryButton();
       } else {
-        _restorePlayerRootFocus();
+        if (!_showOsd || !_osdChildFocused) _restorePlayerRootFocus();
+        if (_showOsd) _scheduleOsdAutoHide();
       }
     });
   }
@@ -3915,9 +3990,11 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
+    // Some Android boxes advertise touch and omit TV features.
+    final remoteEntry = _isAndroid && (key == LogicalKeyboardKey.arrowDown || isMenuKey);
     final action = VodRemoteNavigator.routeVodKey(
       key,
-      isTvMode: CupoDeviceProfile.isTvMode(context),
+      isTvMode: remoteEntry || CupoDeviceProfile.isTvMode(context),
       focusedOnOsdChild: focusedOnOsdChild,
       osdVisible: _showOsd,
       isRepeat: repeat,
@@ -5100,6 +5177,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 Focus(
                   canRequestFocus: false,
                   skipTraversal: true,
+                  onKeyEvent: _handleOsdKey,
                   onFocusChange: (hasFocus) {
                     if (_osdChildFocused != hasFocus && mounted) {
                       if (hasFocus) _liveDigitBuffer.clear();
@@ -5501,14 +5579,45 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  Widget _osdIconButton({
+    Key? key,
+    required FocusNode focusNode,
+    required VoidCallback? onPressed,
+    required Icon icon,
+    required String tooltip,
+  }) {
+    return CupoFocusableBox(
+      key: key,
+      focusNode: focusNode,
+      canRequestFocus: onPressed != null,
+      onTap: onPressed == null ? null : _osdAction(onPressed),
+      builder: (_, focused, hovered) => Tooltip(
+        message: tooltip,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: focused || hovered ? Colors.white24 : Colors.transparent,
+            border: Border.all(
+              color: focused ? Colors.white : Colors.transparent,
+              width: 2.4,
+            ),
+          ),
+          child: icon,
+        ),
+      ),
+    );
+  }
+
   Widget _buildTopBar() {
     final controls = <Widget>[
-      IconButton(
+      _osdIconButton(
+        focusNode: _osdBackFocusNode,
         key: const ValueKey('player_back_btn'),
-        constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
         onPressed: _handleBackButtonPressed,
-        icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-        color: Colors.white,
+        icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20, color: Colors.white),
         tooltip: '返回',
       ),
       const SizedBox(width: 6),
@@ -5525,7 +5634,8 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       ),
       if (_managesPhoneOrientation && _castDevice == null)
-        IconButton(
+        _osdIconButton(
+          focusNode: _osdRotateFocusNode,
           key: const ValueKey('player_osd_rotate_btn'),
           tooltip: _phoneIsLandscape ? '切换竖屏' : '切换横屏',
           onPressed: _togglePhoneOrientation,
@@ -5536,7 +5646,8 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         ),
       if (!CupoDeviceProfile.isTvMode(context))
-        IconButton(
+        _osdIconButton(
+          focusNode: _osdCastFocusNode,
           key: const ValueKey('player_cast_btn'),
           tooltip: _castDevice == null ? '投屏' : '投屏中',
           onPressed: _castDevice == null && !_isResolving
@@ -5594,41 +5705,54 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           ),
         if (_qualityLabel.isNotEmpty)
-          InkWell(
-            onTap: _canSwitchQualityOrRoute ? _showQualityAndRouteSheet : null,
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: _qualityLabel.contains('4K')
-                    ? CupoColors.red.withValues(alpha: 0.9)
-                    : Colors.white.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      _qualityLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
+          CupoFocusableBox(
+            key: const ValueKey('player_top_quality_btn'),
+            focusNode: _osdTopQualityFocusNode,
+            canRequestFocus: _canSwitchQualityOrRoute,
+            onTap: _canSwitchQualityOrRoute
+                ? _osdAction(_showQualityAndRouteSheet)
+                : null,
+            builder: (_, focused, hovered) => AnimatedScale(
+              scale: focused ? 1.05 : 1.0,
+              duration: const Duration(milliseconds: 120),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _qualityLabel.contains('4K')
+                      ? CupoColors.red.withValues(alpha: 0.9)
+                      : Colors.white.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: focused ? Colors.white : Colors.transparent,
+                    width: 2,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        _qualityLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
-                  ),
-                  if (_canSwitchQualityOrRoute) ...[
-                    const SizedBox(width: 3),
-                    const Icon(
-                      Icons.keyboard_arrow_down_rounded,
-                      size: 14,
-                      color: Colors.white,
-                    ),
+                    if (_canSwitchQualityOrRoute) ...[
+                      const SizedBox(width: 3),
+                      const Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 14,
+                        color: Colors.white,
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ),
@@ -5773,12 +5897,14 @@ class _PlayerPageState extends State<PlayerPage> {
                   if (!widget.isLiveMode && _hasNextEpisode)
                     _OsdPillButton(
                       key: const ValueKey('player_osd_next_ep_btn'),
-                      onTap: () => _playEpisode(_episodeIndex + 1),
+                      focusNode: _osdNextFocusNode,
+                      onTap: _osdAction(() => _playEpisode(_episodeIndex + 1)),
                       icon: Icons.skip_next_rounded,
                       label: '下一集',
                     ),
                   if (_isDesktop && !isTv) ...[
-                    IconButton(
+                    _osdIconButton(
+                      focusNode: _osdMuteFocusNode,
                       onPressed: _toggleMute,
                       icon: Icon(
                         _volume <= 0.5
@@ -5807,6 +5933,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       alignment: Alignment.centerRight,
                       child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -5814,32 +5941,36 @@ class _PlayerPageState extends State<PlayerPage> {
                               if (_canSwitchQualityOrRoute) ...[
                                 _OsdPillButton(
                                   key: const ValueKey('player_osd_quality_btn'),
+                                  focusNode: _osdQualityFocusNode,
                                   label: _variants.length > 1
                                       ? '清晰度'
                                       : '线路',
-                                  onTap: _showQualityAndRouteSheet,
+                                  onTap: _osdAction(_showQualityAndRouteSheet),
                                 ),
                                 const SizedBox(width: 8),
                               ],
                               _OsdPillButton(
                                 key: const ValueKey('player_osd_speed_btn'),
+                                focusNode: _osdSpeedFocusNode,
                                 label: '${_speed}x',
-                                onTap: _showSpeedSheet,
+                                onTap: _osdAction(_showSpeedSheet),
                               ),
                               const SizedBox(width: 8),
                               _OsdPillButton(
                                 key: const ValueKey('player_osd_dovi_btn'),
+                                focusNode: _osdDoviFocusNode,
                                 label: _doviPillLabel,
                                 highlighted:
                                     _activeDoviEngine != ActiveDoviEngine.none,
-                                onTap: _cycleDoviMode,
+                                onTap: _osdAction(_cycleDoviMode),
                               ),
                               const SizedBox(width: 8),
                             ],
                             _OsdPillButton(
                               key: const ValueKey('player_osd_tracks_btn'),
+                              focusNode: _osdTracksFocusNode,
                               label: '音轨/字幕',
-                              onTap: _showTracksDialog,
+                              onTap: _osdAction(_showTracksDialog),
                             ),
                             const SizedBox(width: 8),
                             _OsdPillButton(
@@ -5848,17 +5979,19 @@ class _PlayerPageState extends State<PlayerPage> {
                               label: _aspectLabel,
                               highlighted: _aspectMode !=
                                   PlayerAspectSpec.fitOriginal.id,
-                              onTap: _cycleAspectRatio,
+                              onTap: _osdAction(_cycleAspectRatio),
                             ),
                             const SizedBox(width: 8),
                             _OsdPillButton(
                               key: const ValueKey('player_osd_drawer_btn'),
+                              focusNode: _osdDrawerFocusNode,
                               label: widget.isLiveMode ? '切台/换线' : '选集',
-                              onTap: _showEpisodeOrChannelDrawer,
+                              onTap: _osdAction(_showEpisodeOrChannelDrawer),
                             ),
                             if (_isDesktop && !isTv) ...[
                               const SizedBox(width: 6),
-                              IconButton(
+                              _osdIconButton(
+                                focusNode: _osdFullscreenFocusNode,
                                 onPressed: _toggleDesktopFullscreen,
                                 icon: Icon(
                                   _isDesktopFullscreen

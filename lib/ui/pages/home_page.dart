@@ -147,6 +147,7 @@ class _HomePageState extends State<HomePage> {
       backgroundColor: CupoColors.surface,
       onRefresh: () => manager.loadHome(forceRefresh: true),
       child: CustomScrollView(
+        scrollCacheExtent: const ScrollCacheExtent.pixels(480),
         key: const PageStorageKey('cupo_home_scroll'),
         controller: _scrollController,
         slivers: [
@@ -297,10 +298,10 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                     SizedBox(
-                      height: 248,
+                      height: 256,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
-                        padding: EdgeInsets.only(left: leftPad, right: rightPad),
+                        padding: EdgeInsets.fromLTRB(leftPad, 6, rightPad, 6),
                         itemCount: history.length.clamp(0, 16),
                         separatorBuilder: (_, _) => const SizedBox(width: 14),
                         itemBuilder: (_, idx) {

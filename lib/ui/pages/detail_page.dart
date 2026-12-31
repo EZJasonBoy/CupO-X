@@ -586,13 +586,14 @@ class _DetailPageState extends State<DetailPage> {
           Navigator.of(context).maybePop();
         },
       },
-      child: Focus(
-        canRequestFocus: false,
+      child: FocusTraversalGroup(
+        policy: CupoSmoothFocusTraversalPolicy(),
         child: Scaffold(
           backgroundColor: CupoColors.canvas,
           body: Stack(
             children: [
               CustomScrollView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(480),
                 slivers: [
                   SliverToBoxAdapter(
                     child: CinemaBackdrop(

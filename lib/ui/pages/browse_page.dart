@@ -668,6 +668,7 @@ class BrowsePageState extends State<BrowsePage> {
             topInset;
 
     return CustomScrollView(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(480),
       key: const PageStorageKey('cupo_browse_scroll'),
       controller: _scrollController,
       slivers: [

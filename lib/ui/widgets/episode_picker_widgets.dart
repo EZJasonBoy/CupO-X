@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderSliverMultiBoxAdaptor;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/vod_item.dart';
@@ -239,6 +240,7 @@ class EpisodeInteractiveTile extends StatefulWidget {
     required this.builder,
     this.onHoverChange,
     this.onFocusChange,
+    this.focusNode,
     this.autofocus = false,
   });
 
@@ -248,6 +250,7 @@ class EpisodeInteractiveTile extends StatefulWidget {
       builder;
   final ValueChanged<bool>? onHoverChange;
   final ValueChanged<bool>? onFocusChange;
+  final FocusNode? focusNode;
   final bool autofocus;
 
   @override
@@ -267,6 +270,7 @@ class _EpisodeInteractiveTileState extends State<EpisodeInteractiveTile> {
       tooltipKey: _tooltipKey,
       message: widget.fullTitle,
       child: CupoFocusableBox(
+        focusNode: widget.focusNode,
         autofocus: widget.autofocus,
         onTap: widget.onTap,
         onLongPress: _handleLongPress,
@@ -493,7 +497,7 @@ class EpisodeAdaptiveCollection extends StatelessWidget {
 ///   showing full titles directly with no redundant top preview bar
 /// - Lightweight `180ms` hover / touch long-press [EpisodeFullTitleTooltip]
 ///   fallback + strict bottom [SafeArea] & crisp TV D-Pad focus rim
-class PlayerEpisodeSheet extends StatelessWidget {
+class PlayerEpisodeSheet extends StatefulWidget {
   const PlayerEpisodeSheet({
     super.key,
     required this.source,
@@ -512,8 +516,122 @@ class PlayerEpisodeSheet extends StatelessWidget {
   final ScrollController? scrollController;
 
   @override
+  State<PlayerEpisodeSheet> createState() => _PlayerEpisodeSheetState();
+}
+
+class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
+  final _currentEpisodeFocusNode = FocusNode(debugLabel: 'CurrentEpisode');
+  final _currentEpisodeKey = GlobalKey();
+  ScrollController? _ownedController;
+  ScrollController get _controller =>
+      widget.scrollController ?? (_ownedController ??= ScrollController());
+  EpisodeLayoutSpec? _layout;
+  RenderSliverMultiBoxAdaptor? _rows;
+  static const _spacing = 10.0;
+  static const _alignment = 0.35;
+
+  int get _index => widget.source.episodes.isEmpty
+      ? -1
+      : widget.currentEpisodeIndex.clamp(0, widget.source.episodes.length - 1);
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollAndFocusCurrentEpisode();
+  }
+
+  @override
+  void didUpdateWidget(PlayerEpisodeSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.source != oldWidget.source ||
+        widget.currentEpisodeIndex != oldWidget.currentEpisodeIndex ||
+        widget.scrollController != oldWidget.scrollController) {
+      _scrollAndFocusCurrentEpisode();
+    }
+  }
+
+  @override
+  void dispose() {
+    _currentEpisodeFocusNode.dispose();
+    _ownedController?.dispose();
+    super.dispose();
+  }
+
+  double? _measuredRowOffset(int row) {
+    final rows = _rows;
+    if (rows == null || !rows.attached) return null;
+    final first = rows.firstChild;
+    final last = rows.lastChild;
+    if (first == null || last == null || !first.hasSize || !last.hasSize) {
+      return null;
+    }
+    final start = rows.childScrollOffset(first);
+    final lastOffset = rows.childScrollOffset(last);
+    if (start == null || lastOffset == null) return null;
+
+    // Anchor each estimate at the measured edge nearest the missing row.
+    final end = lastOffset + last.size.height;
+    final from = rows.indexOf(first);
+    final to = rows.indexOf(last) + 1;
+    final stride = (end - start) / (to - from);
+    return row < from
+        ? start - (from - row) * stride
+        : end + (row - to) * stride;
+  }
+
+  void _scrollAndFocusCurrentEpisode() {
+    final index = _index;
+    if (index < 0) return;
+    final source = widget.source;
+    final initialFocus = FocusManager.instance.primaryFocus;
+    var jumps = 0;
+    void locate(Duration _) {
+      if (!mounted || widget.source != source || _index != index ||
+          !_controller.hasClients) {
+        return;
+      }
+      final focus = FocusManager.instance.primaryFocus;
+      if (jumps > 0 && focus != initialFocus && focus?.context
+          ?.findAncestorWidgetOfExactType<PlayerEpisodeSheet>() == widget) {
+        return;
+      }
+      final position = _controller.position;
+      final layout = _layout;
+      if (layout == null ||
+          !position.hasViewportDimension ||
+          !position.hasContentDimensions ||
+          position.viewportDimension <= 0) {
+        return;
+      }
+      final tile = _currentEpisodeKey.currentContext;
+      if (tile != null) {
+        Scrollable.ensureVisible(tile, alignment: _alignment);
+        _currentEpisodeFocusNode.requestFocus();
+        return;
+      }
+
+      final row = index ~/ layout.columnCount;
+      final rowOffset = layout.isLongTitleMode
+          ? _measuredRowOffset(row) ?? row * 74.0
+          : row * (EpisodePickerHelper.minTileHeight + _spacing);
+      final offset = (rowOffset - position.viewportDimension * _alignment)
+          .clamp(0.0, position.maxScrollExtent);
+      if (jumps == 3 || offset == position.pixels) return;
+      jumps++;
+      _controller.jumpTo(offset);
+      WidgetsBinding.instance.addPostFrameCallback(locate);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback(locate);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final source = widget.source;
+    final chapters = widget.chapters;
+    final onSelectChapter = widget.onSelectChapter;
     final episodes = source.episodes;
+    final currentIndex = _index;
     final labels = [
       for (final ep in episodes) EpisodePickerHelper.tileLabel(ep),
     ];
@@ -552,7 +670,7 @@ class PlayerEpisodeSheet extends StatelessWidget {
                                 '${formatPlaybackTime(chapters[i].startMs)} · ${chapters[i].title}',
                             selected: false,
                             backgroundColor: CupoColors.surfaceElevated,
-                            onSelect: () => onSelectChapter!(chapters[i]),
+                            onSelect: () => onSelectChapter(chapters[i]),
                           ),
                         ),
                       ),
@@ -573,20 +691,27 @@ class PlayerEpisodeSheet extends StatelessWidget {
             SizedBox(height: isCompactHeight ? 8 : 12),
             Expanded(
               child: EpisodeAdaptiveCollection(
-                controller: scrollController,
+                controller: _controller,
+                mainAxisSpacing: _spacing,
                 itemCount: episodes.length,
                 isLongTitleMode: isLongMode,
-                itemBuilder: (_, idx, layout) {
+                itemBuilder: (context, idx, layout) {
+                  _layout = layout;
+                  final renderObject =
+                      layout.isLongTitleMode ? context.findRenderObject() : null;
+                  _rows = renderObject is RenderSliverMultiBoxAdaptor
+                      ? renderObject
+                      : null;
                   final ep = episodes[idx];
-                  final selected = idx == currentEpisodeIndex;
+                  final selected = idx == currentIndex;
                   final fullTitle = EpisodePickerHelper.fullTitle(ep);
                   final displayLabel = labels[idx];
 
-                  return EpisodeInteractiveTile(
+                  final tile = EpisodeInteractiveTile(
                     key: ValueKey('player_episode_tile_$idx'),
                     fullTitle: fullTitle,
-                    autofocus: selected,
-                    onTap: () => onSelectEpisode(idx),
+                    focusNode: selected ? _currentEpisodeFocusNode : null,
+                    onTap: () => widget.onSelectEpisode(idx),
                     builder: (_, focused, hovered) => AnimatedContainer(
                       duration: const Duration(milliseconds: 140),
                       constraints: const BoxConstraints(
@@ -614,7 +739,8 @@ class PlayerEpisodeSheet extends StatelessWidget {
                                   : (hovered
                                       ? Colors.white.withValues(alpha: 0.35)
                                       : CupoColors.hairline)),
-                          width: focused ? (selected ? 2.4 : 2.0) : 1.0,
+                          // Keep variable row heights stable while focus animates.
+                          width: selected ? 2.4 : 2.0,
                         ),
                         boxShadow: focused
                             ? [
@@ -651,6 +777,9 @@ class PlayerEpisodeSheet extends StatelessWidget {
                       ),
                     ),
                   );
+                  return selected
+                      ? KeyedSubtree(key: _currentEpisodeKey, child: tile)
+                      : tile;
                 },
               ),
             ),

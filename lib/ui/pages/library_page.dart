@@ -191,6 +191,7 @@ class _LibraryPageState extends State<LibraryPage> {
     }
 
     return GridView.builder(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(480),
       padding: const EdgeInsets.only(bottom: 32),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,
@@ -276,6 +277,7 @@ class _LibraryPageState extends State<LibraryPage> {
     }
 
     return GridView.builder(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(480),
       padding: const EdgeInsets.only(bottom: 32),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,

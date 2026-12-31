@@ -502,6 +502,7 @@ class _LivePageState extends State<LivePage> {
                             ),
                           )
                         : GridView.builder(
+                            scrollCacheExtent: const ScrollCacheExtent.pixels(480),
                             padding: const EdgeInsets.only(bottom: 32),
                             gridDelegate:
                                 SliverGridDelegateWithMaxCrossAxisExtent(

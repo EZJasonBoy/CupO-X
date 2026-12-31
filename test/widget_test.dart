@@ -174,7 +174,7 @@ void main() {
     expect(find.byKey(const ValueKey('settings_cloud115_card')), findsOneWidget);
     expect(find.byKey(const ValueKey('settings_cloud115_qr_btn')), findsOneWidget);
     expect(find.byKey(const ValueKey('settings_cloud115_paste_btn')), findsOneWidget);
-    expect(find.text('CupO-X v1.0.40 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.41 · 跨平台原生 4K 影院'), findsOneWidget);
     final diagnostics = find.text('崩溃诊断日志');
     await tester.ensureVisible(diagnostics);
     await tester.tap(diagnostics);
@@ -804,6 +804,77 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('search_site_all')), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV BrowsePage D-Pad scrolls one poster row at a time', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(960, 540);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    CupoDeviceProfile.debugOverrideIsTv = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+    addTearDown(CupoFocusNavigationTracker.reset);
+    final source = _PosterSource(StorageService());
+    addTearDown(source.dispose);
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    await t.pumpWidget(MaterialApp(
+      theme: CupoTheme.build(),
+      home: Scaffold(
+        body: FocusTraversalGroup(
+          policy: CupoSmoothFocusTraversalPolicy(),
+          child: BrowsePage(
+            sourceManager: source,
+            scrollController: controller,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    ));
+    await t.pumpAndSettle();
+    Finder card(int row) => find.byWidgetPredicate(
+      (w) => w is PosterCard && w.title == '电影${row * 5}',
+      skipOffstage: false,
+    );
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    t.widget<PosterCard>(card(0)).focusNode!.requestFocus();
+    await t.pumpAndSettle();
+
+    void expectRow(int row) {
+      final current = FocusManager.instance.primaryFocus!.context!
+          .findAncestorWidgetOfExactType<PosterCard>();
+      expect(current, same(t.widget<PosterCard>(card(row))));
+      final rect = t.getRect(card(row));
+      expect(rect.top, greaterThanOrEqualTo(0));
+      expect(rect.bottom, lessThanOrEqualTo(540));
+      final box = t.widget<AnimatedContainer>(
+        find.descendant(of: card(row), matching: find.byType(AnimatedContainer)).first,
+      ).decoration! as BoxDecoration;
+      expect((box.border! as Border).top.color, Colors.white);
+      expect(box.boxShadow!.first.color.a, closeTo(0.42, 0.01));
+    }
+
+    expectRow(0);
+    final stride = t.getTopLeft(card(1)).dy - t.getTopLeft(card(0)).dy;
+    for (final direction in [1, -1]) {
+      for (var i = 1; i <= 5; i++) {
+        final before = controller.offset;
+        await t.sendKeyEvent(direction == 1
+            ? LogicalKeyboardKey.arrowDown
+            : LogicalKeyboardKey.arrowUp);
+        await t.pump();
+        expect(controller.offset, before);
+        await t.pump(); // Start the scroll ticker scheduled after layout.
+        await t.pump(const Duration(milliseconds: 50));
+        final during = controller.offset;
+        await t.pumpAndSettle();
+        final delta = (controller.offset - before) * direction;
+        expect(delta, inInclusiveRange(0.5, stride * 1.5));
+        expect((during - before) * direction, greaterThan(0));
+        expect((controller.offset - during) * direction, greaterThan(0));
+        expectRow(direction == 1 ? i : 5 - i);
+      }
+    }
   });
 
   testWidgets('Desktop background/foreground & mouse exit preserve scroll offset while real arrow keys still trigger ensureVisible & autoSelect',
@@ -3722,6 +3793,21 @@ class _MockMissingPosterPanEngine extends PanSiteEngine {
       ),
     ];
   }
+}
+
+class _PosterSource extends SourceManager {
+  _PosterSource(StorageService storage)
+      : super(
+          storage: storage,
+          mediaMetaService: _MockDoubanPosterMetaService(storage: storage),
+        );
+
+  @override
+  final homeData = HomePageData(
+    items: List.generate(36, (i) => VodItem(
+      id: '$i', title: '电影$i', siteKey: 'offline', siteName: '离线',
+    )),
+  );
 }
 
 class _MockDoubanPosterMetaService extends MediaMetaService {

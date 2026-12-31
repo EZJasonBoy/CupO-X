@@ -1039,10 +1039,13 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
             child: MediaQuery.removePadding(
               context: context,
               removeLeft: true,
-              child: FocusScope(
-                node: _contentScopeNode,
-                onKeyEvent: _handleContentKeyEvent,
-                child: content,
+              child: FocusTraversalGroup(
+                policy: CupoSmoothFocusTraversalPolicy(),
+                child: FocusScope(
+                  node: _contentScopeNode,
+                  onKeyEvent: _handleContentKeyEvent,
+                  child: content,
+                ),
               ),
             ),
           ),

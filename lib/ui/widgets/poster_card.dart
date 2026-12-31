@@ -130,6 +130,12 @@ class _PosterCardState extends State<PosterCard> {
 
   bool get _active => _hovered || _focused;
 
+  @override
+  void initState() {
+    super.initState();
+    CupoFocusNavigationTracker.ensureInitialized();
+  }
+
   void _notifyPosterInvalid(String url) {
     final trimmed = url.trim();
     if (trimmed.isEmpty || _reportedInvalidUrl == trimmed) return;
@@ -159,7 +165,15 @@ class _PosterCardState extends State<PosterCard> {
   void _setFocused(bool value) {
     if (_focused == value) return;
     setState(() => _focused = value);
-    if (value) widget.onHighlight?.call();
+    if (!value) return;
+    widget.onHighlight?.call();
+    if (CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _focused) {
+          CupoFocusNavigationTracker.ensureTargetVisible(context);
+        }
+      });
+    }
   }
 
   @override
@@ -200,8 +214,9 @@ class _PosterCardState extends State<PosterCard> {
         child: GestureDetector(
           onTap: widget.onTap,
           onLongPress: widget.onLongPress,
-          child: SizedBox(
+          child: Container(
             width: widget.width,
+            padding: const EdgeInsets.all(2),
             child: AnimatedScale(
               scale: _active ? 1.04 : 1.0,
               duration: const Duration(milliseconds: 180),
@@ -218,13 +233,21 @@ class _PosterCardState extends State<PosterCard> {
                         borderRadius: BorderRadius.circular(12),
                         color: CupoColors.surface,
                         border: Border.all(
-                          color: _active
-                              ? Colors.white.withValues(alpha: 0.92)
-                              : CupoColors.hairline,
-                          width: _active ? 1.6 : 0.9,
+                          color: _focused
+                              ? Colors.white
+                              : (_hovered
+                                  ? Colors.white.withValues(alpha: 0.92)
+                                  : CupoColors.hairline),
+                          width: _focused ? 2.6 : (_hovered ? 1.6 : 0.9),
                         ),
                         boxShadow: _active
                             ? [
+                                if (_focused)
+                                  BoxShadow(
+                                    color: Colors.white.withValues(alpha: 0.42),
+                                    blurRadius: 14,
+                                    spreadRadius: 1,
+                                  ),
                                 BoxShadow(
                                   color: Colors.black.withValues(alpha: 0.6),
                                   blurRadius: 18,
@@ -423,7 +446,9 @@ class _PosterCardState extends State<PosterCard> {
                           ? Colors.white
                           : CupoColors.textPrimary.withValues(alpha: 0.92),
                       fontSize: 13,
-                      fontWeight: _active ? FontWeight.w700 : FontWeight.w500,
+                      fontWeight: _focused
+                          ? FontWeight.w800
+                          : (_hovered ? FontWeight.w700 : FontWeight.w500),
                     ),
                   ),
                   if (widget.subtitle.isNotEmpty) ...[

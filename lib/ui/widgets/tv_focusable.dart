@@ -71,78 +71,96 @@ abstract final class CupoFocusNavigationTracker {
     return false;
   }
 
-  /// Walks ancestor elements to find the nearest enclosing [ScrollableState]
-  /// along [axis] that can actually scroll (skipping `NeverScrollableScrollPhysics`
-  /// and shrink-wrapped zero-extent inner scrollables).
-  static ScrollableState? _findEffectiveScrollable(
+  static void ensureTargetVisible(
     BuildContext context, {
-    required Axis axis,
+    double verticalAlignment = 0.42,
+    Duration duration = const Duration(milliseconds: 220),
   }) {
-    ScrollableState? match;
+    final renderObject = context.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) return;
+    RenderBox target = renderObject;
+    RenderBox? innerVertical;
+    var horizontal = false;
+    var vertical = false;
     context.visitAncestorElements((element) {
-      if (element is StatefulElement && element.state is ScrollableState) {
-        final state = element.state as ScrollableState;
-        if (axisDirectionToAxis(state.axisDirection) == axis) {
-          final pos = state.position;
-          final isUnscrollable = _isNeverScrollable(state.widget.physics) ||
-              (pos.hasContentDimensions && pos.maxScrollExtent <= 0.0);
-          if (!isUnscrollable) {
-            match = state;
-            return false;
+      if (element is! StatefulElement || element.state is! ScrollableState) {
+        return true;
+      }
+      final scroll = element.state as ScrollableState;
+      final viewport = element.findRenderObject();
+      if (viewport is! RenderBox || !viewport.hasSize) return true;
+      final position = scroll.position;
+      final axis = axisDirectionToAxis(scroll.axisDirection);
+      if (!_isNeverScrollable(scroll.widget.physics) &&
+          position.hasContentDimensions &&
+          position.maxScrollExtent > 0) {
+        final offset = target.localToGlobal(Offset.zero, ancestor: viewport);
+        if (axis == Axis.horizontal && !horizontal) {
+          horizontal = true;
+          final left = offset.dx;
+          final right = left + target.size.width;
+          if (left < 16 || right > viewport.size.width - 16) {
+            position.ensureVisible(
+              target,
+              alignmentPolicy: left < 16
+                  ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
+                  : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+            );
+          }
+        } else if (axis == Axis.vertical && !vertical) {
+          vertical = true;
+          final height = viewport.size.height;
+          final top = offset.dy;
+          final bottom = top + target.size.height;
+          if (top < height * 0.14 || bottom > height * 0.82) {
+            // Resolve the outer viewport while revealing only the focused item.
+            position.ensureVisible(
+              innerVertical ?? target,
+              targetRenderObject: target,
+              alignment: verticalAlignment,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+            );
           }
         }
       }
-      return true;
+      // Reveal the horizontal strip in its parent, using the parent's viewport.
+      if (axis == Axis.horizontal) {
+        target = viewport;
+        innerVertical = null;
+      } else if (!vertical) {
+        innerVertical = viewport;
+      }
+      return !(horizontal && vertical);
     });
-    return match;
+  }
+}
+
+/// Replace Flutter's immediate reveal with a single smooth D-Pad transition.
+class CupoSmoothFocusTraversalPolicy extends ReadingOrderTraversalPolicy {
+  CupoSmoothFocusTraversalPolicy() : super(requestFocusCallback: _request) {
+    CupoFocusNavigationTracker.ensureInitialized();
   }
 
-  /// Ensures [context] is visible inside enclosing vertical and/or horizontal
-  /// scrollables without shoving already-visible horizontal items off to the
-  /// left when moving right along category/filter strips.
-  static void ensureTargetVisible(
-    BuildContext context, {
-    double verticalAlignment = 0.45,
-    Duration duration = const Duration(milliseconds: 140),
+  static void _request(
+    FocusNode node, {
+    ScrollPositionAlignmentPolicy? alignmentPolicy,
+    double? alignment,
+    Duration? duration,
+    Curve? curve,
   }) {
-    final targetRo = context.findRenderObject();
-    if (targetRo == null) return;
-
-    final hScroll = _findEffectiveScrollable(context, axis: Axis.horizontal);
-    if (hScroll != null && targetRo is RenderBox && targetRo.hasSize) {
-      final vpRo = hScroll.context.findRenderObject();
-      if (vpRo is RenderBox && vpRo.hasSize) {
-        final topLeft = targetRo.localToGlobal(Offset.zero, ancestor: vpRo);
-        final left = topLeft.dx;
-        final right = left + targetRo.size.width;
-        final vpWidth = vpRo.size.width;
-        if (left < 8.0) {
-          hScroll.position.ensureVisible(
-            targetRo,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
-            duration: duration,
-            curve: Curves.easeOutCubic,
-          );
-        } else if (right > vpWidth - 8.0) {
-          hScroll.position.ensureVisible(
-            targetRo,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-            duration: duration,
-            curve: Curves.easeOutCubic,
-          );
-        }
+    node.requestFocus();
+    // HardwareKeyboard handlers may run after the traversal shortcut.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final context = node.context;
+      if (node.hasPrimaryFocus &&
+          context != null &&
+          CupoFocusNavigationTracker.isRecentDirectionalNavigation) {
+        CupoFocusNavigationTracker.ensureTargetVisible(context);
       }
-    }
-
-    final vScroll = _findEffectiveScrollable(context, axis: Axis.vertical);
-    if (vScroll != null) {
-      vScroll.position.ensureVisible(
-        targetRo,
-        alignment: verticalAlignment,
-        duration: duration,
-        curve: Curves.easeOutCubic,
-      );
-    }
+    });
   }
 }
 

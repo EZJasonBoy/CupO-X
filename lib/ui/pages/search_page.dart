@@ -873,6 +873,7 @@ class SearchPageState extends State<SearchPage> {
           // Right pane: Live Pinyin suggestions + site filter + cinema poster wall
           Expanded(
             child: CustomScrollView(
+              scrollCacheExtent: const ScrollCacheExtent.pixels(480),
               key: const PageStorageKey('cupo_tv_search_results_scroll'),
               controller: _scrollController,
               physics: const AlwaysScrollableScrollPhysics(),
@@ -1215,6 +1216,7 @@ class SearchPageState extends State<SearchPage> {
     return Padding(
       padding: EdgeInsets.only(top: viewPadding.top),
       child: CustomScrollView(
+        scrollCacheExtent: const ScrollCacheExtent.pixels(480),
         key: const PageStorageKey('cupo_search_scroll'),
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),

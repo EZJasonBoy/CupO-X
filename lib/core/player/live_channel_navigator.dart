@@ -396,15 +396,11 @@ abstract final class VodRemoteNavigator {
         key == LogicalKeyboardKey.space) {
       return VodRemoteAction.playPause;
     }
-    if (focusedOnOsdChild) {
-      return isTvMode && key == LogicalKeyboardKey.arrowUp
-          ? VodRemoteAction.hideOsd
-          : VodRemoteAction.ignored;
-    }
+    // The OSD owns both rows, including Up from the top row to dismiss.
+    if (focusedOnOsdChild) return VodRemoteAction.ignored;
     if (key == LogicalKeyboardKey.arrowUp) {
-      return isTvMode
-          ? VodRemoteAction.openEpisodeDrawer
-          : VodRemoteAction.volumeUp;
+      if (!isTvMode) return VodRemoteAction.volumeUp;
+      return osdVisible ? VodRemoteAction.focusOsd : VodRemoteAction.openEpisodeDrawer;
     }
     if (key == LogicalKeyboardKey.arrowDown) {
       return isTvMode ? VodRemoteAction.focusOsd : VodRemoteAction.volumeDown;
