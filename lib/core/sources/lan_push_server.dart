@@ -6,6 +6,7 @@ import 'dart:math';
 import '../cloud/cloud115_drive.dart';
 import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart' as cupo_http;
+import '../utils/network_interfaces.dart';
 import 'source_manager.dart';
 import 'subscription_loader.dart';
 
@@ -409,95 +410,13 @@ class LanPushServer {
     }
   }
 
-  /// Probes local network interfaces and selects the best private LAN IPv4
-  /// address (`192.168.*` > `10.*` > `172.16-31.*`), skipping loopback,
-  /// link-local (`169.254.*`), and deprioritizing virtual/TUN adapters.
-  static Future<String> detectLocalLanIpv4() async {
-    try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLoopback: false,
-        includeLinkLocal: false,
-      );
-      return selectBestLanIpv4(
-        interfaces
-            .expand(
-              (iface) => iface.addresses.map(
-                (addr) => (interfaceName: iface.name, address: addr.address),
-              ),
-            )
-            .toList(),
-      );
-    } catch (_) {
-      return '127.0.0.1';
-    }
-  }
+  static Future<String> detectLocalLanIpv4() async =>
+      selectBestLanIpv4(await CupoNetworkInterfaces.listIpv4Candidates());
 
   /// Pure selector exposed for deterministic testing of IPv4 ranking rules.
   static String selectBestLanIpv4(
     List<({String interfaceName, String address})> candidates,
-  ) {
-    String? bestIp;
-    var bestScore = -1;
-
-    for (final item in candidates) {
-      final ip = item.address.trim();
-      if (ip.isEmpty || ip.startsWith('127.') || ip.startsWith('169.254.')) {
-        continue;
-      }
-      final score = _scoreLanCandidate(item.interfaceName, ip);
-      if (score > bestScore) {
-        bestScore = score;
-        bestIp = ip;
-      }
-    }
-
-    return bestIp ?? '127.0.0.1';
-  }
-
-  static int _scoreLanCandidate(String ifaceName, String ip) {
-    final lowerName = ifaceName.toLowerCase();
-    final isVirtual = lowerName.startsWith('utun') ||
-        lowerName.startsWith('tun') ||
-        lowerName.startsWith('tap') ||
-        lowerName.startsWith('docker') ||
-        lowerName.startsWith('vmnet') ||
-        lowerName.startsWith('bridge') ||
-        lowerName.startsWith('awdl') ||
-        lowerName.startsWith('llw') ||
-        lowerName.startsWith('pdp_ip');
-
-    int base;
-    if (ip.startsWith('192.168.')) {
-      base = 300;
-    } else if (ip.startsWith('10.')) {
-      base = 240;
-    } else if (_isPrivate172(ip)) {
-      base = 200;
-    } else if (ip.startsWith('198.18.') || ip.startsWith('198.19.')) {
-      // Proxy TUN fake-IP range
-      base = 20;
-    } else {
-      base = 100;
-    }
-
-    if (isVirtual) {
-      base -= 120;
-    } else if (lowerName == 'en0' ||
-        lowerName == 'wlan0' ||
-        lowerName == 'eth0') {
-      base += 20;
-    }
-    return base;
-  }
-
-  static bool _isPrivate172(String ip) {
-    if (!ip.startsWith('172.')) return false;
-    final parts = ip.split('.');
-    if (parts.length != 4) return false;
-    final second = int.tryParse(parts[1]) ?? -1;
-    return second >= 16 && second <= 31;
-  }
+  ) => CupoNetworkInterfaces.selectBestLanIpv4(candidates) ?? '127.0.0.1';
 
   // ---------------------------------------------------------------------------
   // HTTP Handling

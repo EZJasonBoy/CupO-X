@@ -953,21 +953,6 @@ class SourceManager extends ChangeNotifier {
     return detailed.copyWith(playSources: expandedSources);
   }
 
-  static const List<String> _cloudDriveDirectHostSuffixes = [
-    'quark.cn',
-    'uc.cn',
-    'ucweb.com',
-    '115.com',
-    '115cdn.com',
-    '115cdn.net',
-    'anxia.com',
-    'baidupcs.com',
-    'pcs.baidu.com',
-    'pan.baidu.com',
-    'aliyundrive.com',
-    'alipan.com',
-  ];
-
   /// Returns `true` when [url] points directly to a known domestic cloud-drive
   /// download/CDN host (e.g. `*.pds.quark.cn`, `drive.uc.cn`, `*.pcs.baidu.com`)
   /// returned directly by a CatVod spider so it is automatically accelerated
@@ -977,14 +962,7 @@ class SourceManager extends ChangeNotifier {
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       return false;
     }
-    final host = uri.host.trim().toLowerCase();
-    if (host.isEmpty) return false;
-    for (final suffix in _cloudDriveDirectHostSuffixes) {
-      if (host == suffix || host.endsWith('.$suffix')) {
-        return true;
-      }
-    }
-    return false;
+    return uri.host.isNotEmpty && PanProvider.isManagedOrExtraCloudHost(uri.host);
   }
 
   Future<PlayableStream> resolveEpisodeStream(

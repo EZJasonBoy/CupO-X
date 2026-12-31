@@ -36,19 +36,8 @@ class DetailPage extends StatefulWidget {
   final VoidCallback? onOpenCloudSettings;
 
   /// Resolves the cloud drive provider for a single episode.
-  static PanProvider? detectPanProviderForEpisode(PlayEpisode ep) {
-    switch (ep.panProvider.trim().toLowerCase()) {
-      case 'quark':
-        return PanProvider.quark;
-      case 'uc':
-        return PanProvider.uc;
-      case 'cloud115':
-        return PanProvider.cloud115;
-      case 'baidu':
-        return PanProvider.baidu;
-    }
-    return PanResolver.detectProvider(ep.url);
-  }
+  static PanProvider? detectPanProviderForEpisode(PlayEpisode ep) =>
+      PanProvider.fromId(ep.panProvider) ?? PanResolver.detectProvider(ep.url);
 
   /// Resolves the cloud drive provider representing [source], if any.
   static PanProvider? detectPanProviderForSource(PlaySource source) {
@@ -59,14 +48,7 @@ class DetailPage extends StatefulWidget {
     return _nameProvider(source.name);
   }
 
-  static PanProvider? _nameProvider(String name) {
-    final lower = name.toLowerCase();
-    if (lower.contains('115')) return PanProvider.cloud115;
-    if (lower.contains('百度')) return PanProvider.baidu;
-    if (lower.contains('夸克')) return PanProvider.quark;
-    if (lower.contains('uc')) return PanProvider.uc;
-    return null;
-  }
+  static PanProvider? _nameProvider(String name) => PanProvider.detectFromName(name);
 
   /// Formats an episode/resource chip with an unmistakable `[夸克]` / `[UC]` /
   /// `[百度]` source badge plus purified quality/episode spec so cluttered raw
@@ -88,12 +70,7 @@ class DetailPage extends StatefulWidget {
       return _formatEpisodeLabel(ep.name, maxLen: maxLen);
     }
 
-    final prefix = switch (provider) {
-      PanProvider.quark => '[夸克]',
-      PanProvider.uc => '[UC]',
-      PanProvider.baidu => '[百度]',
-      PanProvider.cloud115 => '[115]',
-    };
+    final prefix = '[${provider.shortBadge}]';
     final bodyMaxLen = (maxLen - prefix.length - 1).clamp(10, maxLen);
     final rawCandidate = _chooseCleanCandidate(ep, provider);
     final purified = _purifyPanResourceSpec(
@@ -477,24 +454,9 @@ class _DetailPageState extends State<DetailPage> {
 
   bool _routeNeedsCloudBinding(PlaySource source) {
     final storage = widget.sourceManager.storage;
-    for (final provider in EpisodeRouteLabels(source).requiredProviders) {
-      if (provider == PanProvider.quark &&
-          storage.quarkCookie.trim().isEmpty) {
-        return true;
-      }
-      if (provider == PanProvider.uc && storage.ucCookie.trim().isEmpty) {
-        return true;
-      }
-      if (provider == PanProvider.cloud115 &&
-          storage.cloud115Cookie.trim().isEmpty) {
-        return true;
-      }
-      if (provider == PanProvider.baidu &&
-          storage.baiduCookie.trim().isEmpty) {
-        return true;
-      }
-    }
-    return false;
+    return EpisodeRouteLabels(source).requiredProviders.any(
+      (provider) => storage.panCookie(provider).trim().isEmpty,
+    );
   }
 
   VodItem _withOrderedRoutes(VodItem item) {

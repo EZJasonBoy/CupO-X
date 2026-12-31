@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cupo_x/core/cloud/baidu_drive.dart';
+import 'package:cupo_x/core/cloud/cloud115_drive.dart';
 import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
@@ -38,6 +39,39 @@ class _Uc extends UcDriveEngine with _PendingChecks {}
 
 class _Baidu extends BaiduDriveEngine with _PendingChecks {}
 
+class _QrQuark extends QuarkDriveEngine {
+  int polls = 0;
+
+  @override
+  Future<QuarkQrSession> createQrLoginSession() async =>
+      const QuarkQrSession(token: 'fixture', qrUrl: 'https://example.org/qr');
+
+  @override
+  Future<QuarkQrPollResult> pollQrLogin(String token) async {
+    polls++;
+    return const QuarkQrPollResult(status: QuarkQrStatus.error, message: 'retrying');
+  }
+}
+
+class _Qr115 extends Cloud115DriveEngine {
+  final channels = <Cloud115QrApp>[];
+  int polls = 0;
+
+  @override
+  Future<Cloud115QrSession> createQrLoginSession({
+    Cloud115QrApp app = Cloud115QrApp.alipaymini,
+  }) async {
+    channels.add(app);
+    return Cloud115QrSession(uid: '', time: 0, sign: '', qrUrl: 'https://example.org/qr', app: app);
+  }
+
+  @override
+  Future<Cloud115QrPollResult> pollQrLogin(Cloud115QrSession session) async {
+    polls++;
+    return const Cloud115QrPollResult(Cloud115QrStatus.error, message: 'stopped');
+  }
+}
+
 class _CountingProxy extends LocalStreamProxy {
   int polls = 0;
 
@@ -57,6 +91,90 @@ Future<StorageService> _storage() async {
 }
 
 void main() {
+  testWidgets('Quark retries transient errors and stops polling on every TV back key', (
+    tester,
+  ) async {
+    final storage = await _storage();
+    final engine = _QrQuark();
+    final manager = SourceManager(
+      storage: storage,
+      panResolver: PanResolver(storage: storage, quarkDrive: engine),
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(body: SettingsPage(sourceManager: manager)),
+      ),
+    );
+    final button = find.byKey(const ValueKey('settings_quark_qr_btn'));
+    final title = find.text('夸克网盘官方扫码登录');
+    for (final key in [
+      LogicalKeyboardKey.escape,
+      LogicalKeyboardKey.browserBack,
+      LogicalKeyboardKey.goBack,
+    ]) {
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(title, findsOneWidget);
+      final before = engine.polls;
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 2));
+      expect(engine.polls, before + 2);
+      expect(find.text('刷新二维码'), findsNothing);
+      // Android has goBack but no Browser Back mapping in flutter_test.
+      await tester.sendKeyEvent(
+        key,
+        platform: key == LogicalKeyboardKey.browserBack ? 'windows' : 'android',
+        physicalKey: key == LogicalKeyboardKey.goBack ? PhysicalKeyboardKey.escape : null,
+      );
+      await tester.pumpAndSettle();
+      expect(title, findsNothing);
+      await tester.pump(const Duration(seconds: 3));
+      expect(engine.polls, before + 2);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('115 channel change restarts the session and poll errors require refresh', (
+    tester,
+  ) async {
+    final storage = await _storage();
+    final engine = _Qr115();
+    final manager = SourceManager(
+      storage: storage,
+      panResolver: PanResolver(storage: storage, cloud115Drive: engine),
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(body: SettingsPage(sourceManager: manager)),
+      ),
+    );
+    final button = find.byKey(const ValueKey('settings_cloud115_qr_btn'));
+    await tester.ensureVisible(button);
+    await tester.pumpAndSettle();
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(find.text('115 网盘官方扫码登录'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButton<Cloud115QrApp>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(Cloud115QrApp.tv.label).last);
+    await tester.pumpAndSettle();
+    expect(engine.channels, [Cloud115QrApp.alipaymini, Cloud115QrApp.tv]);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 3));
+    expect(engine.polls, 1);
+    expect(find.text('stopped'), findsOneWidget);
+    expect(find.text('刷新二维码'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('115 网盘官方扫码登录'), findsNothing);
+  });
+
   testWidgets(
     'checks start together and Baidu LAN push replaces stale results',
     (tester) async {

@@ -7,6 +7,7 @@ import 'package:xml/xml.dart';
 
 import '../cloud/local_stream_proxy.dart';
 import '../utils/doh_resolver.dart';
+import '../utils/network_interfaces.dart';
 
 enum CastDeliveryMode {
   direct('直连投屏中 · 可放心锁屏或退出', '电视正在独立拉流播放，锁屏、切后台或退出本页不会中断观看。'),
@@ -148,101 +149,17 @@ class DlnaCastService {
   static String selectBestLanIpv4ForTarget(
     List<({String interfaceName, String address})> candidates, {
     String? targetHost,
-  }) => _selectLanIpv4(candidates, targetHost: targetHost) ?? '127.0.0.1';
-
-  static String? _selectLanIpv4(
-    List<({String interfaceName, String address})> candidates, {
-    String? targetHost,
-    bool physicalLanOnly = false,
-  }) {
-    final target = InternetAddress.tryParse(targetHost ?? '')?.rawAddress;
-    String? best;
-    var bestScore = -1;
-    for (final item in candidates) {
-      final ip = item.address.trim();
-      final bytes = InternetAddress.tryParse(ip)?.rawAddress;
-      if (bytes == null ||
-          bytes.length != 4 ||
-          bytes[0] == 127 ||
-          bytes[0] == 0 ||
-          ip.startsWith('169.254.') ||
-          ip.startsWith('198.18.') ||
-          ip.startsWith('198.19.')) {
-        continue;
-      }
-      final name = item.interfaceName.toLowerCase();
-      final virtual = const [
-        'utun',
-        'tun',
-        'tap',
-        'ppp',
-        'docker',
-        'vmnet',
-        'bridge',
-        'awdl',
-        'llw',
-        'pdp_ip',
-      ].any(name.startsWith);
-      if (virtual || name.startsWith('lo')) continue;
-      var score = ip.startsWith('192.168.')
-          ? 300
-          : bytes[0] == 10
-          ? 240
-          : bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31
-          ? 200
-          : bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127
-          ? 180
-          : 100;
-      if (physicalLanOnly && score == 100) continue;
-      if (target != null &&
-          target.length == 4 &&
-          bytes[0] == target[0] &&
-          bytes[1] == target[1]) {
-        if (bytes[2] == target[2]) {
-          score += 500;
-        } else if (score > 100) {
-          score += 150;
-        }
-      }
-      if (const {'en0', 'wlan0', 'eth0'}.contains(name)) score += 20;
-      if (score > bestScore) {
-        bestScore = score;
-        best = ip;
-      }
-    }
-    return best;
-  }
+  }) => CupoNetworkInterfaces.selectBestLanIpv4(candidates, targetHost: targetHost) ?? '127.0.0.1';
 
   static List<String> buildLanUnicastTargets(
     List<({String interfaceName, String address})> candidates,
-  ) {
-    final ip = _selectLanIpv4(candidates, physicalLanOnly: true);
-    if (ip == null) return const [];
-    final prefix = ip.substring(0, ip.lastIndexOf('.') + 1);
-    final local = candidates.map((item) => item.address.trim()).toSet();
-    return [
-      for (var i = 1; i <= 254; i++)
-        if (!local.contains('$prefix$i')) '$prefix$i',
-    ];
-  }
-
-  static Future<List<({String interfaceName, String address})>>
-  _interfaces() async {
-    final interfaces = await NetworkInterface.list(
-      type: InternetAddressType.IPv4,
-    );
-    return [
-      for (final interface in interfaces)
-        for (final ip in interface.addresses)
-          (interfaceName: interface.name, address: ip.address),
-    ];
-  }
+  ) => CupoNetworkInterfaces.buildLanUnicastTargets(candidates);
 
   static Future<String> detectLocalLanIpv4ForTarget(String? targetHost) async =>
-      selectBestLanIpv4ForTarget(await _interfaces(), targetHost: targetHost);
+      selectBestLanIpv4ForTarget(await CupoNetworkInterfaces.listIpv4Candidates(), targetHost: targetHost);
 
   static Future<List<String>> detectLocalUnicastTargets() async =>
-      buildLanUnicastTargets(await _interfaces());
+      buildLanUnicastTargets(await CupoNetworkInterfaces.listIpv4Candidates());
 
   static String _text(XmlNode node, String name) =>
       node.descendantElements

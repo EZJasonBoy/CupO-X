@@ -11,24 +11,11 @@ import '../utils/title_cleaner.dart';
 import 'baidu_drive.dart';
 import 'cloud115_drive.dart';
 import 'local_stream_proxy.dart';
+import 'pan_provider.dart';
 import 'quark_drive.dart';
 import 'uc_drive.dart';
 
-enum PanProvider {
-  quark,
-  uc,
-  baidu,
-  cloud115;
-
-  String get id => name;
-
-  String get displayName => switch (this) {
-        PanProvider.quark => '夸克网盘',
-        PanProvider.uc => 'UC 网盘',
-        PanProvider.baidu => '百度网盘',
-        PanProvider.cloud115 => '115 网盘',
-      };
-}
+export 'pan_provider.dart';
 
 class ParsedPanLink {
   const ParsedPanLink({
@@ -98,6 +85,22 @@ class PanResolver {
   final BaiduDriveEngine baidu;
   final Cloud115DriveEngine cloud115;
   final LocalStreamProxy streamProxy;
+
+  Future<CloudAccountInfo?> verifyAccount(PanProvider provider, String cookie) =>
+      switch (provider) {
+        PanProvider.quark => quark.verifyCookie(cookie),
+        PanProvider.uc => uc.verifyCookie(cookie),
+        PanProvider.baidu => baidu.verifyCookie(cookie),
+        PanProvider.cloud115 => cloud115.verifyCookie(cookie),
+      };
+
+  Future<int> clearTempFolder(PanProvider provider, String cookie) =>
+      switch (provider) {
+        PanProvider.quark => quark.clearTempFolder(cookie),
+        PanProvider.uc => uc.clearTempFolder(cookie),
+        PanProvider.baidu => baidu.clearTempFolder(cookie),
+        PanProvider.cloud115 => cloud115.clearTempFolder(cookie),
+      };
 
   static final RegExp _anyPanUrlRegex = RegExp(
     r'''(?:https?://|//|(?<![A-Za-z0-9.-]))(?:(?:pan\.quark\.cn|drive\.uc\.cn|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com))/s/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com/(?:s/[A-Za-z0-9_-]+|share/init\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*))(?:\?[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?(?:#[^\s"'<>)\]\uff09,\uff0c\u4e00-\u9fff\\]*)?''',
@@ -767,43 +770,18 @@ class PanResolver {
   }
 
   String _requireCookie(PanProvider provider) {
-    if (provider == PanProvider.cloud115) {
-      final cookie = storage.cloud115Cookie.trim();
-      if (!Cloud115DriveEngine.hasRequiredCookies(cookie)) {
-        throw const PanAuthRequiredException(
-          provider: PanProvider.cloud115,
-          message: '请先前往「设置 → 网盘绑定」扫码登录 115 网盘或粘贴 Cookie。',
-        );
-      }
-      return cookie;
-    }
-    if (provider == PanProvider.quark) {
-      final cookie = storage.quarkCookie.trim();
-      if (cookie.isEmpty) {
-        throw const PanAuthRequiredException(
-          provider: PanProvider.quark,
-          message: '请先前往「设置 → 网盘绑定」扫码登录夸克网盘（或粘贴 Cookie）后再播放 4K 原画资源。',
-        );
-      }
-      return cookie;
-    }
-
-    if (provider == PanProvider.baidu) {
-      final cookie = storage.baiduCookie.trim();
-      if (cookie.isEmpty) {
-        throw const PanAuthRequiredException(
-          provider: PanProvider.baidu,
-          message: '请先前往「设置 → 网盘绑定」扫码登录百度网盘（或粘贴 BDUSS Cookie）后再播放百度网盘资源。',
-        );
-      }
-      return cookie;
-    }
-
-    final cookie = storage.ucCookie.trim();
-    if (cookie.isEmpty) {
-      throw const PanAuthRequiredException(
-        provider: PanProvider.uc,
-        message: '请先前往「设置 → 网盘绑定」配置 UC 网盘 Cookie 后再播放 UC 网盘资源。',
+    final cookie = storage.panCookie(provider).trim();
+    if (provider == PanProvider.cloud115
+        ? !Cloud115DriveEngine.hasRequiredCookies(cookie)
+        : cookie.isEmpty) {
+      throw PanAuthRequiredException(
+        provider: provider,
+        message: switch (provider) {
+          PanProvider.quark => '请先前往「设置 → 网盘绑定」扫码登录夸克网盘（或粘贴 Cookie）后再播放 4K 原画资源。',
+          PanProvider.uc => '请先前往「设置 → 网盘绑定」配置 UC 网盘 Cookie 后再播放 UC 网盘资源。',
+          PanProvider.baidu => '请先前往「设置 → 网盘绑定」扫码登录百度网盘（或粘贴 BDUSS Cookie）后再播放百度网盘资源。',
+          PanProvider.cloud115 => '请先前往「设置 → 网盘绑定」扫码登录 115 网盘或粘贴 Cookie。',
+        },
       );
     }
     return cookie;

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../cloud/pan_provider.dart';
 import '../models/media_meta.dart';
 import '../models/playback_models.dart';
 import '../models/site_config.dart';
@@ -594,6 +595,21 @@ class StorageService {
   Future<void> setBaiduCookie(String cookie) async {
     await _requirePrefs.setString(_kBaiduCookie, cookie.trim());
   }
+
+  String panCookie(PanProvider provider) => switch (provider) {
+        PanProvider.quark => quarkCookie,
+        PanProvider.uc => ucCookie,
+        PanProvider.baidu => baiduCookie,
+        PanProvider.cloud115 => cloud115Cookie,
+      };
+
+  Future<void> setPanCookie(PanProvider provider, String cookie) =>
+      switch (provider) {
+        PanProvider.quark => setQuarkCookie(cookie),
+        PanProvider.uc => setUcCookie(cookie),
+        PanProvider.baidu => setBaiduCookie(cookie),
+        PanProvider.cloud115 => setCloud115Cookie(cookie),
+      };
 
   bool get doubanScrapeEnabled =>
       _requirePrefs.getBool(_kDoubanScrapeEnabled) ?? true;

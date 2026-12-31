@@ -57,6 +57,142 @@ class _StubCatVodDirectPanEngine extends CatVodJsEngine {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  for (final uc in [false, true]) {
+    test('${uc ? 'UC' : 'Quark'} verification, video and batch subtitle endpoints', () async {
+      final requests = <RequestOptions>[];
+      final downloads = <String>[];
+      final refreshed = <bool>[];
+      final attempts = <bool>[];
+      final dio = Dio()
+        ..httpClientAdapter = _MockAdapter((request) async {
+          requests.add(request);
+          final uri = request.uri;
+          ResponseBody data(Object value) =>
+              ResponseBody.fromString(jsonEncode({'data': value}), 200);
+          if (uri.path == '/account/info') {
+            return uc ? ResponseBody.fromString('{}', 401) : data({'nickname': ''});
+          }
+          if (uri.path.endsWith('/member')) {
+            return data({'total_capacity': 42, 'member_type': 'VIP'});
+          }
+          if (uri.path.endsWith('/save')) {
+            final body = jsonDecode(request.data as String);
+            attempts.add(body['stoken'] == 'renewed' && body['fid_token_list'].single == 'renewed');
+            return attempts.length == 1
+                ? ResponseBody.fromString('{"code":41020}', 403)
+                : data({'task_id': 'task'});
+          }
+          if (uri.path.endsWith('/token')) return data({'stoken': 'renewed'});
+          if (uri.path.endsWith('/detail')) {
+            return data({
+              'list': [
+                {
+                  'fid': 'video',
+                  'file_name': 'movie.mp4',
+                  'file_type': 1,
+                  'share_fid_token': 'renewed',
+                },
+              ],
+            });
+          }
+          if (uri.path.endsWith('/task')) {
+            return data({
+              'status': 2,
+              'save_as': {
+                'save_as_top_fids': ['video'],
+              },
+            });
+          }
+          if (uri.path.endsWith('/sort')) {
+            return data({
+              'list': uri.queryParameters['pdir_fid'] == '0'
+                  ? [
+                      {'fid': 'dir', 'file_name': 'CupO-X_Temp', 'dir': true},
+                    ]
+                  : [
+                      if (!uc) {'fid': 'video', 'file_name': 'movie.mp4'},
+                      {'fid': 'sub', 'file_name': 'movie.srt'},
+                    ],
+            });
+          }
+          if (uri.path.endsWith('/download')) {
+            final fid = jsonDecode(request.data as String)['fids'].single as String;
+            downloads.add(uri.toString());
+            if (uc && uri.queryParameters['entry'] == 'ft') {
+              return ResponseBody.fromString(
+                '{"data":[]}',
+                fid == 'video' ? 403 : 200,
+                headers: {
+                  'set-cookie': ['__puus=$fid; Path=/'],
+                },
+              );
+            }
+            if (uc) {
+              refreshed.add(request.headers['Cookie'].toString().contains('__puus=$fid'));
+              if (!uri.path.endsWith('/v2/download')) return data([]);
+            }
+            return data([
+              {'fid': fid, 'download_url': 'https://example.org/$fid'},
+            ]);
+          }
+          return data({'video_list': []});
+        });
+      final http = cupo_http.HttpClient(dio: dio);
+      final quark = QuarkDriveEngine(httpClient: http, transcodeRetryDelay: Duration.zero);
+      final browser = UcDriveEngine(httpClient: http, transcodeRetryDelay: Duration.zero);
+      final engine = uc ? browser : quark;
+      final account = await engine.verifyCookie('fixture');
+      expect(account?.nickname, uc ? 'UC 网盘用户' : null);
+      expect(requests.length, uc ? 2 : 1);
+      expect(requests.first.uri.host, uc ? 'drive.uc.cn' : 'pan.quark.cn');
+      await expectLater(
+        engine.clearTempFolder(''),
+        throwsA(uc ? isA<UcDriveException>() : isA<QuarkDriveException>()),
+      );
+      final resolve = uc ? browser.resolveDirectStream : quark.resolveDirectStreamWithSubtitles;
+      final stream = await resolve(
+        pwdId: 'share',
+        passcode: '',
+        fid: 'video',
+        shareFidToken: 'fixture',
+        fileName: 'movie.mp4',
+        cookie: 'fixture',
+        stoken: 'fixture',
+        siblingSubtitles: const [
+          CloudShareFile(fid: 'sub', fileName: 'movie.srt', shareFidToken: ''),
+        ],
+      );
+      expect(stream.url, 'https://example.org/video');
+      expect(stream.subtitles.single.url, 'https://example.org/sub');
+      final endpoints = uc
+          ? [
+              'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=&entry=ft',
+              'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=',
+              'https://pc-api.uc.cn/1/clouddrive/file/v2/download?pr=UCBrowser&fr=pc&uc_param_str=',
+            ]
+          : ['https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&uc_param_str='];
+      expect(downloads, [...endpoints, ...endpoints]);
+      expect(attempts, uc ? [false, true] : isEmpty);
+      if (uc) {
+        expect(refreshed, [true, true, true, true]);
+        expect(stream.headers['Cookie']!.contains('__puus=video'), isTrue);
+        expect(stream.subtitles.single.headers['Cookie']!.contains('__puus=sub'), isTrue);
+      }
+      for (final request in requests) {
+        expect(request.headers.containsKey('Origin'), isFalse);
+        expect(request.headers['Referer'], uc ? 'https://drive.uc.cn/' : 'https://pan.quark.cn/');
+        expect(
+          request.headers['User-Agent'],
+          contains(uc ? 'uc-cloud-drive/' : 'quark-cloud-drive/'),
+        );
+        if (request.uri.path.startsWith('/1/clouddrive/')) {
+          expect(request.uri.host, uc ? 'pc-api.uc.cn' : 'drive-pc.quark.cn');
+          expect(request.uri.queryParameters['pr'], uc ? 'UCBrowser' : 'ucpro');
+        }
+      }
+    });
+  }
+
   group('v1.0.27 Quark/UC VIP expiry verification & cache key stability', () {
     final fixedNow = DateTime.utc(2026, 12, 16, 12, 0, 0);
     final pastSec =

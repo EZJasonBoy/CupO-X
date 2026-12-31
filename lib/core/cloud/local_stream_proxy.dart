@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart' as cupo_http;
 import '../player/subtitle_support.dart';
+import 'pan_provider.dart';
 
 /// Live telemetry snapshot for a registered [LocalStreamProxy] stream.
 class ProxyStreamStats {
@@ -368,14 +369,9 @@ class LocalStreamProxy {
   int get peakTotalMemoryBytes => _peakTotalMemoryBytes;
 
   static const int defaultCloud115MaxConcurrency = 4;
-  static const _cloud115Domains = ['115.com', '115cdn.com', '115cdn.net', 'anxia.com'];
 
-  static bool isCloud115Host(String url) {
-    final host = url.contains('/')
-        ? Uri.tryParse(url)?.host.toLowerCase() ?? ''
-        : url.toLowerCase();
-    return _cloud115Domains.any((d) => host == d || host.endsWith('.$d'));
-  }
+  static bool isCloud115Host(String url) =>
+      PanProvider.detectProviderFromHost(url) == PanProvider.cloud115;
 
   // 跨域 CDN 可续签并使用播放票据，账号登录字段仅用于 115 服务域。
   static final _loginField = RegExp(
@@ -395,14 +391,8 @@ class LocalStreamProxy {
   /// Returns true when [url] belongs to Quark or UC Cloud Drive CDN/API hosts
   /// where non-VIP original downloads enforce strict concurrency & UID caps.
   static bool isQuarkOrUcHost(String url) {
-    final host = (Uri.tryParse(url.trim())?.host ?? '').toLowerCase();
-    if (host.isEmpty) return false;
-    return host == 'quark.cn' ||
-        host.endsWith('.quark.cn') ||
-        host == 'uc.cn' ||
-        host.endsWith('.uc.cn') ||
-        host == 'ucweb.com' ||
-        host.endsWith('.ucweb.com');
+    final provider = PanProvider.detectProviderFromHost(url);
+    return provider == PanProvider.quark || provider == PanProvider.uc;
   }
 
   /// Returns true when local time [now] falls within PG's evening peak window

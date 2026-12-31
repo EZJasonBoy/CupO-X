@@ -8,8 +8,12 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../cloud/pan_provider.dart';
 import 'darwin_bound_http.dart';
 import 'json_comment_stripper.dart';
+import 'network_interfaces.dart';
+
+export 'network_interfaces.dart' show PhysicalInterfaceInfo;
 
 /// Socket connection callback signature (injectable for deterministic unit tests).
 typedef SocketStartConnectFn = Future<ConnectionTask<Socket>> Function(
@@ -20,9 +24,6 @@ typedef SocketStartConnectFn = Future<ConnectionTask<Socket>> Function(
 
 /// Host lookup callback signature (injectable for deterministic unit tests).
 typedef HostLookupFn = Future<List<InternetAddress>> Function(String host);
-
-/// Physical IPv4 interface descriptor.
-typedef PhysicalInterfaceInfo = ({String name, InternetAddress address});
 
 /// Physical interface discovery callback (injectable for unit tests).
 typedef PhysicalInterfacesFn = Future<List<PhysicalInterfaceInfo>> Function();
@@ -155,83 +156,6 @@ class DohResolver {
   static const int maxPass1PhysicalBindIps = 2;
   static const Duration pass1PhysicalBindBudget = Duration(seconds: 5);
   static const Duration defaultEdgeDialTimeout = Duration(milliseconds: 3500);
-
-  static const List<String> _virtualIfacePrefixes = [
-    'utun',
-    'tun',
-    'tap',
-    'ppp',
-    'wg',
-    'ipsec',
-    'lo',
-    'awdl',
-    'llw',
-    'bridge',
-    'anpi',
-    'ap',
-    'veth',
-    'docker',
-    'vmnet',
-    'vbox',
-    'zt',
-    'tailscale',
-    'gif',
-    'stf',
-    'wintun',
-    'clash',
-    'mihomo',
-    'sing-box',
-    'singbox',
-    'meta',
-    'nekoray',
-    'v2ray',
-    'vethernet',
-    'hyper-v',
-    'vmware',
-    'zerotier',
-    'flclash',
-    'surge',
-    'loon',
-    'shadowrocket',
-  ];
-
-  static const List<String> _virtualIfaceKeywords = [
-    'wintun',
-    'clash',
-    'mihomo',
-    'sing-box',
-    'singbox',
-    'nekoray',
-    'v2ray',
-    'vethernet',
-    'hyper-v',
-    'vmware',
-    'tailscale',
-    'zerotier',
-    'flclash',
-    'wireguard',
-    'tap-windows',
-    'utun',
-    'virtualbox',
-  ];
-
-  static const List<String> _domesticCloudDriveSuffixes = [
-    'quark.cn',
-    'uc.cn',
-    'ucweb.com',
-    '115.com',
-    '115cdn.com',
-    '115cdn.net',
-    'anxia.com',
-    'baidupcs.com',
-    'baidu.com',
-    'bdstatic.com',
-    'bcebos.com',
-    'aliyundrive.com',
-    'alipan.com',
-    'aliyuncs.com',
-    'alicdn.com',
-  ];
 
   final bool _hasCustomDirectDio;
   final bool _hasCustomSystemDio;
@@ -434,45 +358,15 @@ class DohResolver {
   /// Crucially preserves `100.64.0.0/10` (RFC 6598 CGNAT) used by Chinese
   /// 4G/5G/5GA mobile carriers on `pdp_ip0`, while rejecting loopback,
   /// link-local, multicast, and VPN Fake-IP pools (`198.18.0.0/15`, `240.0.0.0/4`).
-  static bool isUsablePhysicalInterfaceIp(String ip) {
-    final parts = ip.trim().split('.');
-    if (parts.length != 4) return false;
-    final b0 = int.tryParse(parts[0]);
-    final b1 = int.tryParse(parts[1]);
-    final b2 = int.tryParse(parts[2]);
-    final b3 = int.tryParse(parts[3]);
-    if (b0 == null || b1 == null || b2 == null || b3 == null) return false;
-    if (b0 < 0 ||
-        b0 > 255 ||
-        b1 < 0 ||
-        b1 > 255 ||
-        b2 < 0 ||
-        b2 > 255 ||
-        b3 < 0 ||
-        b3 > 255) {
-      return false;
-    }
-    if (b0 == 0 || b0 == 127) return false;
-    if (b0 == 169 && b1 == 254) return false;
-    if (b0 == 198 && (b1 == 18 || b1 == 19)) return false;
-    if (b0 >= 224) return false;
-    return true;
-  }
+  static bool isUsablePhysicalInterfaceIp(String ip) =>
+      CupoNetworkInterfaces.isUsablePhysicalInterfaceIp(ip);
 
   /// Returns `true` when [host] belongs to a domestic Chinese cloud-drive API
   /// or CDN domain (`*.quark.cn`, `*.uc.cn`, `*.baidupcs.com`, `*.baidu.com`,
   /// `*.aliyundrive.com`, `*.alicdn.com`, etc.) that must always bypass system
   /// HTTP proxies / Clash TUN and connect directly to domestic edge nodes.
-  static bool isDomesticCloudDriveHost(String host) {
-    final clean = host.trim().toLowerCase();
-    if (clean.isEmpty) return false;
-    for (final suffix in _domesticCloudDriveSuffixes) {
-      if (clean == suffix || clean.endsWith('.$suffix')) {
-        return true;
-      }
-    }
-    return false;
-  }
+  static bool isDomesticCloudDriveHost(String host) =>
+      PanProvider.isManagedOrExtraCloudHost(host, includeBroadDomesticSuffixes: true);
 
   /// Returns the `HttpClient.findProxy` directive for [uri]:
   /// - Always `'DIRECT'` when [directAll] is true, for loopback hosts, or for
@@ -492,62 +386,15 @@ class DohResolver {
     return HttpClient.findProxyFromEnvironment(uri);
   }
 
-  static bool isVirtualInterfaceName(String name) {
-    final lower = name.trim().toLowerCase();
-    if (lower.isEmpty) return true;
-    if (_virtualIfacePrefixes.any(lower.startsWith)) return true;
-    if (_virtualIfaceKeywords.any(lower.contains)) return true;
-    if (RegExp(r'(?:^|[\s\-_()./])meta(?:$|[\s\-_()./])').hasMatch(lower)) {
-      return true;
-    }
-    return false;
-  }
+  static bool isVirtualInterfaceName(String name) =>
+      CupoNetworkInterfaces.isVirtualInterfaceName(name);
 
-  /// Filters and priority-ranks raw IPv4 interface records, excluding virtual
-  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, `wintun`, `clash`, `mihomo`,
-  /// `sing-box`, `meta`, `nekoray`, `v2ray`, etc.) while retaining cellular
-  /// CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
   static List<PhysicalInterfaceInfo> filterPhysicalIpv4Interfaces(
     Iterable<PhysicalInterfaceInfo> rawInterfaces,
-  ) {
-    final candidates = <PhysicalInterfaceInfo>[];
-    for (final entry in rawInterfaces) {
-      final nameLower = entry.name.trim().toLowerCase();
-      if (nameLower.isEmpty) continue;
-      if (isVirtualInterfaceName(nameLower)) continue;
-      if (entry.address.type != InternetAddressType.IPv4) continue;
-      final ip = entry.address.address.trim();
-      if (!isUsablePhysicalInterfaceIp(ip)) continue;
-      candidates.add(entry);
-    }
-    candidates.sort(
-      (a, b) => _ifaceRank(a.name).compareTo(_ifaceRank(b.name)),
-    );
-    return candidates;
-  }
+  ) => CupoNetworkInterfaces.filterPhysicalIpv4Interfaces(rawInterfaces);
 
-  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`/
-  /// `wintun`/`clash`/`mihomo`/`sing-box`/`meta`/`nekoray`/`v2ray`, loopback,
-  /// link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT `100.64.0.0/10`
-  /// on `pdp_ip0`), ordered by priority
-  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> `Wi-Fi`/`以太网` -> others).
-  static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() async {
-    try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLoopback: false,
-      );
-      final flattened = <PhysicalInterfaceInfo>[];
-      for (final iface in interfaces) {
-        for (final addr in iface.addresses) {
-          flattened.add((name: iface.name, address: addr));
-        }
-      }
-      return filterPhysicalIpv4Interfaces(flattened);
-    } catch (_) {
-      return const [];
-    }
-  }
+  static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() =>
+      CupoNetworkInterfaces.discoverPhysicalIpv4Interfaces();
 
   /// Picks and caches (60s) the highest-priority physical LAN/cellular IPv4
   /// interface address for direct `Socket.startConnect(sourceAddress: ...)`
@@ -788,22 +635,6 @@ class DohResolver {
         } catch (_) {}
       },
     );
-  }
-
-  static int _ifaceRank(String name) {
-    final lower = name.trim().toLowerCase();
-    if (lower == 'en0') return 0;
-    if (lower == 'pdp_ip0') return 1;
-    if (lower == 'wlan0') return 2;
-    if (lower.startsWith('eth')) return 3;
-    if (lower == 'en1') return 4;
-    if (lower.contains('wi-fi') || lower.contains('wifi') || lower == 'wlan') {
-      return 5;
-    }
-    if (lower.contains('ethernet') || lower.contains('以太网')) return 6;
-    if (lower.startsWith('en')) return 7;
-    if (lower.startsWith('pdp_ip')) return 8;
-    return 20;
   }
 
   /// Returns true when [ip] falls inside common VPN/TUN Fake-IP CIDRs:

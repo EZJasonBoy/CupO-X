@@ -27,7 +27,6 @@ import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
-import '../../core/utils/doh_resolver.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/dlna_cast_widgets.dart';
@@ -3157,20 +3156,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final streamHost = streamUri?.host.toLowerCase() ?? '';
     if (subHost.isEmpty) return false;
     if (streamHost.isNotEmpty && subHost == streamHost) return true;
-    if (DohResolver.isDomesticCloudDriveHost(subHost) &&
-        streamHost.isNotEmpty &&
-        DohResolver.isDomesticCloudDriveHost(streamHost)) {
-      bool isQuark(String h) => h.contains('quark.cn') || h.contains('quark.sm.cn');
-      bool isUc(String h) => h.contains('uc.cn') || h.contains('ucweb.com');
-      bool isBaidu(String h) =>
-          h.contains('baidu.com') || h.contains('baidupcs.com');
-      bool is115(String h) => LocalStreamProxy.isCloud115Host(h);
-      return (is115(subHost) && is115(streamHost)) ||
-          (isQuark(subHost) && isQuark(streamHost)) ||
-          (isUc(subHost) && isUc(streamHost)) ||
-          (isBaidu(subHost) && isBaidu(streamHost));
-    }
-    return false;
+    final provider = PanProvider.detectProviderFromHost(
+      subHost, includeBroadDomesticSuffixes: true,
+    );
+    return provider != null &&
+        provider == PanProvider.detectProviderFromHost(
+          streamHost, includeBroadDomesticSuffixes: true,
+        );
   }
 
   static String _preferredSubtitleFileName(

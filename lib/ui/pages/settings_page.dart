@@ -8,6 +8,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/cloud115_drive.dart';
+import '../../core/cloud/pan_provider.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/player/mpv_error_classifier.dart';
@@ -71,14 +72,8 @@ class _SettingsPageState extends State<SettingsPage> {
   String _persistedSubscriptionUrl = '';
   bool _isImporting = false;
   bool _isRefreshingRepo = false;
-  CloudAccountInfo? _quarkAccount;
-  CloudAccountInfo? _ucAccount;
-  CloudAccountInfo? _baiduAccount;
-  CloudAccountInfo? _cloud115Account;
-  bool _checkingCloud115 = false;
-  bool _checkingQuark = false;
-  bool _checkingUc = false;
-  bool _checkingBaidu = false;
+  final _accounts = <PanProvider, CloudAccountInfo?>{};
+  final _checking = <PanProvider>{};
   int _metaCacheCount = 0;
 
   void _syncSubscriptionUrlField(String realUrl) {
@@ -146,13 +141,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _loadAsyncStatuses() async {
-    final storage = widget.sourceManager.storage;
-    if (storage.cloud115Cookie.isNotEmpty) unawaited(_checkCloud115());
     await Future.wait([
       _loadMetaCacheCount(),
-      _checkQuark(),
-      _checkUc(),
-      _checkBaidu(),
+      for (final provider in PanProvider.values) _checkPanAccount(provider),
     ]);
   }
 
@@ -161,42 +152,21 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted) setState(() => _metaCacheCount = count);
   }
 
-  Future<void> _checkQuark() async {
+  Future<void> _checkPanAccount(PanProvider provider) async {
     final storage = widget.sourceManager.storage;
-    final cookie = storage.quarkCookie;
+    final cookie = storage.panCookie(provider);
     if (cookie.trim().isEmpty) return;
-    setState(() => _checkingQuark = true);
+    setState(() {
+      _checking.add(provider);
+      if (provider == PanProvider.cloud115) _accounts.remove(provider);
+    });
     try {
-      final info = await widget.sourceManager.panResolver.quark.verifyCookie(cookie);
-      if (mounted && storage.quarkCookie == cookie) _quarkAccount = info;
+      final info = await widget.sourceManager.panResolver.verifyAccount(provider, cookie);
+      if (mounted && storage.panCookie(provider) == cookie) {
+        _accounts[provider] = info;
+      }
     } finally {
-      if (mounted) setState(() => _checkingQuark = false);
-    }
-  }
-
-  Future<void> _checkUc() async {
-    final storage = widget.sourceManager.storage;
-    final cookie = storage.ucCookie;
-    if (cookie.trim().isEmpty) return;
-    setState(() => _checkingUc = true);
-    try {
-      final info = await widget.sourceManager.panResolver.uc.verifyCookie(cookie);
-      if (mounted && storage.ucCookie == cookie) _ucAccount = info;
-    } finally {
-      if (mounted) setState(() => _checkingUc = false);
-    }
-  }
-
-  Future<void> _checkBaidu() async {
-    final storage = widget.sourceManager.storage;
-    final cookie = storage.baiduCookie;
-    if (cookie.trim().isEmpty) return;
-    setState(() => _checkingBaidu = true);
-    try {
-      final info = await widget.sourceManager.panResolver.baidu.verifyCookie(cookie);
-      if (mounted && storage.baiduCookie == cookie) _baiduAccount = info;
-    } finally {
-      if (mounted) setState(() => _checkingBaidu = false);
+      if (mounted) setState(() => _checking.remove(provider));
     }
   }
 
@@ -327,13 +297,13 @@ class _SettingsPageState extends State<SettingsPage> {
         } else if (payload.type == LanPushType.tmdbToken) {
           _tmdbController.text = storage.tmdbToken;
         } else if (payload.type == LanPushType.cloud115Cookie) {
-          unawaited(_checkCloud115());
+          unawaited(_checkPanAccount(PanProvider.cloud115));
         } else if (payload.type == LanPushType.quarkCookie) {
-          unawaited(_checkQuark());
+          unawaited(_checkPanAccount(PanProvider.quark));
         } else if (payload.type == LanPushType.ucCookie) {
-          unawaited(_checkUc());
+          unawaited(_checkPanAccount(PanProvider.uc));
         } else if (payload.type == LanPushType.baiduCookie) {
-          unawaited(_checkBaidu());
+          unawaited(_checkPanAccount(PanProvider.baidu));
         }
         setState(() {});
         _toast('扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');
@@ -419,174 +389,146 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Quark QR Login & Cookie Actions
-  // ---------------------------------------------------------------------------
+  Future<void> _showQuarkQrLoginDialog() {
+    final engine = widget.sourceManager.panResolver.quark;
+    return _showQrLogin(
+      PanProvider.quark,
+      _CloudQrLoginDialog<QuarkQrSession>(
+        title: '夸克网盘官方扫码登录',
+        loading: '正在生成夸克官方登录二维码...',
+        pending: '请使用手机夸克 App 扫描下方二维码',
+        scanned: '已扫码，请在手机上点击「确认登录」',
+        createSession: engine.createQrLoginSession,
+        poll: (session) async {
+          final res = await engine.pollQrLogin(session.token);
+          return _qrOutcome(res.status, res.cookie, res.message);
+        },
+        qrBuilder: (session) => _qrImage(session.qrUrl),
+      ),
+    );
+  }
 
-  Future<void> _showQuarkQrLoginDialog() async {
+  Future<void> _showBaiduQrLoginDialog() {
+    final engine = widget.sourceManager.panResolver.baidu;
+    return _showQrLogin(
+      PanProvider.baidu,
+      _CloudQrLoginDialog<BaiduQrSession>(
+        title: '百度网盘官方扫码登录（零 AppKey）',
+        loading: '正在生成百度网盘官方登录二维码...',
+        pending: '请使用手机百度 / 百度网盘 App 扫描下方二维码',
+        scanned: '已扫码，请在手机端点击「确认登录」',
+        createSession: engine.createQrLoginSession,
+        poll: (session) async {
+          final res = await engine.pollQrLogin(session);
+          return _qrOutcome(res.status, res.cookie, res.message);
+        },
+        qrBuilder: (session) => Image.network(
+          session.qrImageUrl,
+          width: 200,
+          height: 200,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) =>
+              const Icon(Icons.qr_code_2_rounded, color: CupoColors.red, size: 64),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQrLogin(PanProvider provider, Widget dialog) async {
     final cookie = await showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _QuarkQrLoginDialog(
-        quarkEngine: widget.sourceManager.panResolver.quark,
-      ),
+      builder: (_) => dialog,
     );
-    if (cookie != null && cookie.isNotEmpty) {
-      await widget.sourceManager.storage.setQuarkCookie(cookie);
-      final info =
-          await widget.sourceManager.panResolver.quark.verifyCookie(cookie);
-      if (mounted) {
-        setState(() => _quarkAccount = info);
-        _toast(
-          info != null
-              ? '夸克网盘绑定成功：${info.nickname}'
-              : '夸克 Cookie 已保存',
-        );
-      }
-    }
+    if (cookie == null || cookie.isEmpty) return;
+    await _savePanCookie(provider, cookie, scan: true);
   }
 
-  Future<void> _showPasteCookieDialog({required bool isQuark}) async {
-    final initialValue = isQuark
-        ? widget.sourceManager.storage.quarkCookie
-        : widget.sourceManager.storage.ucCookie;
+  Future<void> _showPasteCookieDialog(PanProvider provider) async {
     final raw = await showDialog<String>(
       context: context,
       builder: (_) => _PasteCookieDialog(
-        title: isQuark ? '手动绑定夸克 Cookie' : '手动绑定 UC 网盘 Cookie',
-        initialCookie: initialValue,
+        title: switch (provider) {
+          PanProvider.quark => '手动绑定夸克 Cookie',
+          PanProvider.uc => '手动绑定 UC 网盘 Cookie',
+          _ => '手动绑定${provider.displayName} Cookie',
+        },
+        initialCookie: widget.sourceManager.storage.panCookie(provider),
       ),
     );
     if (!mounted || raw == null) return;
+    await _savePanCookie(
+      provider,
+      provider == PanProvider.baidu ? BaiduDriveEngine.normalizeCookieInput(raw) : raw.trim(),
+    );
+  }
 
-    final trimmed = raw.trim();
-    if (isQuark) {
-      await widget.sourceManager.storage.setQuarkCookie(trimmed);
-      final info = trimmed.isEmpty
-          ? null
-          : await widget.sourceManager.panResolver.quark.verifyCookie(trimmed);
-      if (mounted) {
-        setState(() => _quarkAccount = info);
-        _toast(
-          trimmed.isEmpty
-              ? '已解绑夸克网盘'
-              : (info != null
-                  ? '夸克验证通过：${info.nickname}'
-                  : 'Cookie 已保存，但未能验证昵称，请确认是否完整有效'),
-        );
-      }
+  Future<void> _savePanCookie(PanProvider provider, String cookie, {bool scan = false}) async {
+    final manager = widget.sourceManager;
+    await manager.storage.setPanCookie(provider, cookie);
+    final info = cookie.isEmpty ? null : await manager.panResolver.verifyAccount(provider, cookie);
+    if (!mounted || manager.storage.panCookie(provider) != cookie) return;
+    setState(() => _accounts[provider] = info);
+    final badge = provider.shortBadge;
+    if (scan) {
+      _toast(info != null ? '${provider.displayName}绑定成功：${info.nickname}' : '$badge Cookie 已保存');
+    } else if (cookie.isEmpty) {
+      _toast(provider == PanProvider.uc ? '已解绑 UC 网盘' : '已解绑${provider.displayName}');
+    } else if (info != null) {
+      _toast('$badge${provider == PanProvider.uc ? ' ' : ''}验证通过：${info.nickname}');
     } else {
-      await widget.sourceManager.storage.setUcCookie(trimmed);
-      final info = trimmed.isEmpty
-          ? null
-          : await widget.sourceManager.panResolver.uc.verifyCookie(trimmed);
-      if (mounted) {
-        setState(() => _ucAccount = info);
-        _toast(
-          trimmed.isEmpty
-              ? '已解绑 UC 网盘'
-              : (info != null
-                  ? 'UC 验证通过：${info.nickname}'
-                  : 'Cookie 已保存，但未能验证账号状态，请确认是否完整有效'),
-        );
-      }
+      _toast(switch (provider) {
+        PanProvider.quark => 'Cookie 已保存，但未能验证昵称，请确认是否完整有效',
+        PanProvider.baidu => 'Cookie 已保存，但未能验证账号状态，请确认 BDUSS / STOKEN 完整',
+        _ => 'Cookie 已保存，但未能验证账号状态，请确认是否完整有效',
+      });
     }
   }
 
-  Future<void> _clearCloudTemp({required bool isQuark}) async {
+  Future<void> _clearPanTemp(PanProvider provider) async {
+    final manager = widget.sourceManager;
     try {
-      final count = isQuark
-          ? await widget.sourceManager.panResolver.quark.clearTempFolder(
-              widget.sourceManager.storage.quarkCookie,
-            )
-          : await widget.sourceManager.panResolver.uc.clearTempFolder(
-              widget.sourceManager.storage.ucCookie,
-            );
-      _toast(
-        count > 0
-            ? '已清理 /CupO-X_Temp 内 $count 个临时转存文件'
-            : '/CupO-X_Temp 目录已为空',
+      final count = await manager.panResolver.clearTempFolder(
+        provider,
+        manager.storage.panCookie(provider),
       );
+      final baidu = provider == PanProvider.baidu;
+      final path = baidu ? '/CupO_Temp' : '/CupO-X_Temp';
+      if (provider == PanProvider.cloud115) {
+        _toast('已清理 $path 内 $count 个文件');
+      } else {
+        _toast(count > 0 ? '已清理 $path 内 $count 个${baidu ? '临时目录' : '临时转存文件'}' : '$path 目录已为空');
+      }
+    } on Cloud115DriveException catch (e) {
+      _toast(e.message);
     } catch (e) {
+      if (provider == PanProvider.cloud115) rethrow;
       _toast('清理失败：$e');
     }
   }
 
-  Future<void> _showBaiduQrLoginDialog() async {
-    final cookie = await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => _BaiduQrLoginDialog(
-        baiduEngine: widget.sourceManager.panResolver.baidu,
-      ),
-    );
-    if (cookie != null && cookie.isNotEmpty) {
-      await widget.sourceManager.storage.setBaiduCookie(cookie);
-      final info =
-          await widget.sourceManager.panResolver.baidu.verifyCookie(cookie);
-      if (mounted) {
-        setState(() => _baiduAccount = info);
-        _toast(
-          info != null
-              ? '百度网盘绑定成功：${info.nickname}'
-              : '百度 Cookie 已保存',
-        );
-      }
+  String _aliStatus(PanProvider provider, bool bound) {
+    if (_checking.contains(provider)) return '正在校验账号状态...';
+    final info = _accounts[provider];
+    if (info != null) {
+      final quota = info.totalBytes > 0
+          ? ' · 已用 ${formatBytes(info.usedBytes)} / ${formatBytes(info.totalBytes)}'
+          : '';
+      return '已绑定：${info.nickname}$quota';
     }
-  }
-
-  Future<void> _showPasteBaiduCookieDialog() async {
-    final initialValue = widget.sourceManager.storage.baiduCookie;
-    final raw = await showDialog<String>(
-      context: context,
-      builder: (_) => _PasteCookieDialog(
-        title: '手动绑定百度网盘 Cookie',
-        initialCookie: initialValue,
-      ),
-    );
-    if (!mounted || raw == null) return;
-
-    final cleaned = BaiduDriveEngine.normalizeCookieInput(raw);
-    await widget.sourceManager.storage.setBaiduCookie(cleaned);
-    final info = cleaned.isEmpty
-        ? null
-        : await widget.sourceManager.panResolver.baidu.verifyCookie(cleaned);
-    if (mounted) {
-      setState(() => _baiduAccount = info);
-      _toast(
-        cleaned.isEmpty
-            ? '已解绑百度网盘'
-            : (info != null
-                ? '百度验证通过：${info.nickname}'
-                : 'Cookie 已保存，但未能验证账号状态，请确认 BDUSS / STOKEN 完整'),
-      );
+    if (provider == PanProvider.quark) {
+      return bound ? '已保存 Cookie（点击刷新或重新绑定）' : '未绑定 · 扫码即享 4K 原画秒播';
     }
-  }
-
-  Future<void> _clearBaiduTemp() async {
-    try {
-      final count = await widget.sourceManager.panResolver.baidu.clearTempFolder(
-        widget.sourceManager.storage.baiduCookie,
-      );
-      _toast(
-        count > 0
-            ? '已清理 /CupO_Temp 内 $count 个临时目录'
-            : '/CupO_Temp 目录已为空',
-      );
-    } catch (e) {
-      _toast('清理失败：$e');
-    }
+    return bound ? '已保存 Cookie' : '未绑定 · 支持 UC 分享链接原画直链';
   }
 
   String _formatBaiduStatusText(bool initialized, String rawCookie) {
-    if (_checkingBaidu) return '正在校验账号与会员状态...';
-    if (_baiduAccount != null) {
-      final acc = _baiduAccount!;
+    if (_checking.contains(PanProvider.baidu)) return '正在校验账号与会员状态...';
+    final acc = _accounts[PanProvider.baidu];
+    if (acc != null) {
       final vipLabel = acc.vipType >= 2
           ? 'SVIP 超级会员 · 自动原画极速'
-          : (acc.vipType == 1
-              ? 'VIP 会员 · 自动 1080P 免限速'
-              : '普通免费用户 · 自动 1080P 免限速');
+          : (acc.vipType == 1 ? 'VIP 会员 · 自动 1080P 免限速' : '普通免费用户 · 自动 1080P 免限速');
       final quota = acc.totalBytes > 0
           ? ' · 已用 ${formatBytes(acc.usedBytes)} / ${formatBytes(acc.totalBytes)}'
           : '';
@@ -598,33 +540,48 @@ class _SettingsPageState extends State<SettingsPage> {
     return '未绑定 · 零 AppKey 扫码 / 粘贴 Cookie（SVIP 原画 + 普通号免限速 1080P）';
   }
 
-  Future<void> _checkCloud115() async {
-    final storage = widget.sourceManager.storage;
-    final cookie = storage.cloud115Cookie;
-    setState(() {
-      _checkingCloud115 = true;
-      _cloud115Account = null;
-    });
-    final info = await widget.sourceManager.panResolver.cloud115.verifyCookie(cookie);
-    if (!mounted) return;
-    setState(() {
-      if (storage.cloud115Cookie == cookie) _cloud115Account = info;
-      _checkingCloud115 = false;
-    });
+  Widget _cloud115QrDialog(Cloud115DriveEngine engine) {
+    var channel = Cloud115QrApp.alipaymini;
+    return _CloudQrLoginDialog<Cloud115QrSession>(
+      title: '115 网盘官方扫码登录',
+      loading: '正在生成二维码...',
+      pending: '请用手机 115 App 扫码',
+      scanned: '已扫码，请在手机上确认登录',
+      stopOnError: true,
+      createSession: () => engine.createQrLoginSession(app: channel),
+      poll: (session) async {
+        final res = await engine.pollQrLogin(session);
+        return _qrOutcome(res.status, res.cookie, res.message);
+      },
+      qrBuilder: (session) => _qrImage(session.qrUrl),
+      headerBuilder: (restart) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DropdownButton<Cloud115QrApp>(
+            value: channel,
+            items: [
+              for (final app in Cloud115QrApp.values)
+                DropdownMenuItem(value: app, child: Text(app.label)),
+            ],
+            onChanged: (app) {
+              if (app == null || app == channel) return;
+              channel = app;
+              restart();
+            },
+          ),
+          Text(channel == Cloud115QrApp.alipaymini ? '默认通道不影响手机和网页端登录' : '同一通道已登录的设备可能会退出'),
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
   }
 
   Future<void> _bindCloud115({required bool scan}) async {
     final manager = widget.sourceManager;
-    final raw = await showDialog<String>(
-      context: context,
-      builder: (_) => scan
-          ? _Cloud115QrLoginDialog(engine: manager.panResolver.cloud115)
-          : const _PasteCookieDialog(
-              title: '手动绑定 115 网盘 Cookie',
-              initialCookie: '',
-              obscure: true,
-            ),
-    );
+    final dialog = scan
+        ? _cloud115QrDialog(manager.panResolver.cloud115)
+        : const _PasteCookieDialog(title: '手动绑定 115 网盘 Cookie', initialCookie: '', obscure: true);
+    final raw = await showDialog<String>(context: context, builder: (_) => dialog);
     if (!mounted || raw == null) return;
     final cookie = Cloud115DriveEngine.normalizeCookieInput(raw);
     if (!Cloud115DriveEngine.hasRequiredCookies(cookie)) {
@@ -633,14 +590,14 @@ class _SettingsPageState extends State<SettingsPage> {
     }
     await manager.storage.setCloud115Cookie(cookie);
     if (!mounted) return;
-    await _checkCloud115();
-    _toast(_cloud115Account == null ? '已保存，暂未验证登录状态' : '115 网盘绑定成功');
+    await _checkPanAccount(PanProvider.cloud115);
+    _toast(_accounts[PanProvider.cloud115] == null ? '已保存，暂未验证登录状态' : '115 网盘绑定成功');
   }
 
   String _cloud115Status(bool bound) {
-    if (_checkingCloud115) return '正在校验 115 网盘账号...';
+    if (_checking.contains(PanProvider.cloud115)) return '正在校验 115 网盘账号...';
     if (!bound) return '未绑定 · 支持原画、云端转码和外挂字幕';
-    final info = _cloud115Account;
+    final info = _accounts[PanProvider.cloud115];
     if (info == null) return '已保存登录信息，暂未验证账号状态';
     final tier = switch (info.vipType) {
       2 => '永久 VIP',
@@ -651,18 +608,6 @@ class _SettingsPageState extends State<SettingsPage> {
         ? ' · 已用 ${formatBytes(info.usedBytes)} / ${formatBytes(info.totalBytes)}'
         : '';
     return '已绑定 · $tier$quota';
-  }
-
-  Future<void> _clearCloud115Temp() async {
-    final manager = widget.sourceManager;
-    try {
-      final count = await manager.panResolver.cloud115.clearTempFolder(
-        manager.storage.cloud115Cookie,
-      );
-      _toast('已清理 /CupO-X_Temp 内 $count 个文件');
-    } on Cloud115DriveException catch (e) {
-      _toast(e.message);
-    }
   }
 
   void _toast(String text) {
@@ -729,7 +674,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 // 0. Top TV / Quick Actions card (first D-Pad focus landing target!)
                 _buildTvQuickActionsCard(
                   quarkBound: quarkBound,
-                  quarkAccount: _quarkAccount,
+                  quarkAccount: _accounts[PanProvider.quark],
                 ),
                 const SizedBox(height: 18),
 
@@ -979,29 +924,23 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     _CloudBindCard(
                       title: '夸克网盘 (Quark)',
-                      statusText: _checkingQuark
-                          ? '正在校验账号状态...'
-                          : _quarkAccount != null
-                              ? '已绑定：${_quarkAccount!.nickname}'
-                                  '${_quarkAccount!.totalBytes > 0 ? ' · 已用 ${formatBytes(_quarkAccount!.usedBytes)} / ${formatBytes(_quarkAccount!.totalBytes)}' : ''}'
-                              : (initialized && storage.quarkCookie.isNotEmpty
-                                  ? '已保存 Cookie（点击刷新或重新绑定）'
-                                  : '未绑定 · 扫码即享 4K 原画秒播'),
+                      statusText: _aliStatus(PanProvider.quark, initialized && storage.quarkCookie.isNotEmpty),
                       bound: initialized && storage.quarkCookie.isNotEmpty,
                       actions: [
                         FilledButton.icon(
+                          key: const ValueKey('settings_quark_qr_btn'),
                           onPressed: _showQuarkQrLoginDialog,
                           icon: const Icon(Icons.qr_code_rounded, size: 18),
                           label: const Text('扫码登录'),
                         ),
                         OutlinedButton(
                           onPressed: () =>
-                              _showPasteCookieDialog(isQuark: true),
+                              _showPasteCookieDialog(PanProvider.quark),
                           child: const Text('手动粘贴 Cookie'),
                         ),
                         if (initialized && storage.quarkCookie.isNotEmpty)
                           OutlinedButton(
-                            onPressed: () => _clearCloudTemp(isQuark: true),
+                            onPressed: () => _clearPanTemp(PanProvider.quark),
                             child: const Text('清理 /CupO-X_Temp'),
                           ),
                       ],
@@ -1009,25 +948,18 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(height: 12),
                     _CloudBindCard(
                       title: 'UC 网盘 (drive.uc.cn)',
-                      statusText: _checkingUc
-                          ? '正在校验账号状态...'
-                          : _ucAccount != null
-                              ? '已绑定：${_ucAccount!.nickname}'
-                                  '${_ucAccount!.totalBytes > 0 ? ' · 已用 ${formatBytes(_ucAccount!.usedBytes)} / ${formatBytes(_ucAccount!.totalBytes)}' : ''}'
-                              : (initialized && storage.ucCookie.isNotEmpty
-                                  ? '已保存 Cookie'
-                                  : '未绑定 · 支持 UC 分享链接原画直链'),
+                      statusText: _aliStatus(PanProvider.uc, initialized && storage.ucCookie.isNotEmpty),
                       bound: initialized && storage.ucCookie.isNotEmpty,
                       actions: [
                         OutlinedButton.icon(
                           onPressed: () =>
-                              _showPasteCookieDialog(isQuark: false),
+                              _showPasteCookieDialog(PanProvider.uc),
                           icon: const Icon(Icons.key_rounded, size: 17),
                           label: const Text('手动粘贴 Cookie'),
                         ),
                         if (initialized && storage.ucCookie.isNotEmpty)
                           OutlinedButton(
-                            onPressed: () => _clearCloudTemp(isQuark: false),
+                            onPressed: () => _clearPanTemp(PanProvider.uc),
                             child: const Text('清理 /CupO-X_Temp'),
                           ),
                       ],
@@ -1051,13 +983,13 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                         OutlinedButton(
                           key: const ValueKey('settings_baidu_paste_btn'),
-                          onPressed: _showPasteBaiduCookieDialog,
+                          onPressed: () => _showPasteCookieDialog(PanProvider.baidu),
                           child: const Text('粘贴 Cookie'),
                         ),
                         if (initialized && storage.baiduCookie.trim().isNotEmpty)
                           OutlinedButton(
                             key: const ValueKey('settings_baidu_clear_temp_btn'),
-                            onPressed: _clearBaiduTemp,
+                            onPressed: () => _clearPanTemp(PanProvider.baidu),
                             child: const Text('清理 /CupO_Temp'),
                           ),
                       ],
@@ -1086,14 +1018,14 @@ class _SettingsPageState extends State<SettingsPage> {
                         if (initialized && storage.cloud115Cookie.trim().isNotEmpty)
                           OutlinedButton(
                             key: const ValueKey('settings_cloud115_clear_temp_btn'),
-                            onPressed: _clearCloud115Temp,
+                            onPressed: () => _clearPanTemp(PanProvider.cloud115),
                             child: const Text('清理 /CupO-X_Temp'),
                           ),
                         if (initialized && storage.cloud115Cookie.isNotEmpty)
                           TextButton(
                             onPressed: () async {
                               await storage.setCloud115Cookie('');
-                              if (mounted) setState(() => _cloud115Account = null);
+                              if (mounted) setState(() => _accounts[PanProvider.cloud115] = null);
                             },
                             child: const Text('解绑'),
                           ),
@@ -2383,30 +2315,53 @@ class _CrashDiagnosticsDialogState extends State<_CrashDiagnosticsDialog> {
   }
 }
 
-/// Real Quark official QR code login modal with 2-second automatic polling.
-class _QuarkQrLoginDialog extends StatefulWidget {
-  const _QuarkQrLoginDialog({required this.quarkEngine});
+enum _CloudQrState { pending, scanned, confirmed, expired, error }
 
-  final QuarkDriveEngine quarkEngine;
+typedef _CloudQrPollOutcome = ({_CloudQrState state, String cookie, String message});
+
+_CloudQrPollOutcome _qrOutcome(Enum status, String cookie, String message) =>
+    (state: _CloudQrState.values.byName(status.name), cookie: cookie, message: message);
+
+Widget _qrImage(String url) =>
+    QrImageView(data: url, version: QrVersions.auto, size: 200, backgroundColor: Colors.white);
+
+class _CloudQrLoginDialog<TSession extends Object> extends StatefulWidget {
+  const _CloudQrLoginDialog({
+    required this.title,
+    required this.loading,
+    required this.pending,
+    required this.scanned,
+    required this.createSession,
+    required this.poll,
+    required this.qrBuilder,
+    this.headerBuilder,
+    this.stopOnError = false,
+  });
+
+  final String title, loading, pending, scanned;
+  final Future<TSession> Function() createSession;
+  final Future<_CloudQrPollOutcome> Function(TSession session) poll;
+  final Widget Function(TSession session) qrBuilder;
+  final Widget Function(VoidCallback restart)? headerBuilder;
+  final bool stopOnError;
 
   @override
-  State<_QuarkQrLoginDialog> createState() => _QuarkQrLoginDialogState();
+  State<_CloudQrLoginDialog<TSession>> createState() => _CloudQrLoginDialogState<TSession>();
 }
 
-class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
-  QuarkQrSession? _session;
-  String _statusText = '正在生成夸克官方登录二维码...';
-  bool _loading = true;
-  bool _expired = false;
-  bool _isPolling = false;
-  bool _completed = false;
-  int _sessionSeq = 0;
+class _CloudQrLoginDialogState<TSession extends Object>
+    extends State<_CloudQrLoginDialog<TSession>> {
+  TSession? _session;
   Timer? _pollTimer;
+  int _sessionSeq = 0;
+  bool _completed = false;
+  bool _retry = false;
+  late String _status;
 
   @override
   void initState() {
     super.initState();
-    _initQrSession();
+    _start();
   }
 
   @override
@@ -2415,250 +2370,88 @@ class _QuarkQrLoginDialogState extends State<_QuarkQrLoginDialog> {
     super.dispose();
   }
 
-  Future<void> _initQrSession() async {
+  void _close([String? cookie]) {
+    if (_completed) return;
+    _completed = true;
     _pollTimer?.cancel();
-    final seq = ++_sessionSeq;
-    setState(() {
-      _loading = true;
-      _expired = false;
-      _completed = false;
-      _isPolling = false;
-      _statusText = '正在生成夸克官方登录二维码...';
-    });
+    _sessionSeq++;
+    Navigator.of(context).pop(cookie);
+  }
 
+  Future<void> _start() async {
+    final seq = ++_sessionSeq;
+    _pollTimer?.cancel();
+    setState(() {
+      _session = null;
+      _retry = false;
+      _status = widget.loading;
+    });
     try {
-      final session = await widget.quarkEngine.createQrLoginSession();
-      if (!mounted || _completed || seq != _sessionSeq) return;
+      final session = await widget.createSession();
+      if (!mounted || seq != _sessionSeq) return;
       setState(() {
         _session = session;
-        _loading = false;
-        _statusText = '请使用手机夸克 App 扫描下方二维码';
+        _status = widget.pending;
       });
-      _pollTimer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _pollStatus(),
-      );
-    } catch (e) {
-      if (!mounted || _completed || seq != _sessionSeq) return;
+      _schedulePoll(session, seq);
+    } on Exception catch (e) {
+      if (!mounted || seq != _sessionSeq) return;
       setState(() {
-        _loading = false;
-        _expired = true;
-        _statusText = '生成二维码失败：$e';
+        _retry = true;
+        _status = e is Cloud115DriveException ? e.message : '生成二维码失败：$e';
       });
     }
   }
 
-  Future<void> _pollStatus() async {
-    final session = _session;
-    if (_isPolling || _completed || session == null || !mounted) return;
-    _isPolling = true;
-    final seq = _sessionSeq;
-    try {
-      final res = await widget.quarkEngine.pollQrLogin(session.token);
-      if (!mounted || _completed || seq != _sessionSeq) return;
-
-      switch (res.status) {
-        case QuarkQrStatus.pending:
-          setState(() => _statusText = '请使用手机夸克 App 扫描下方二维码');
-        case QuarkQrStatus.scanned:
-          setState(() => _statusText = '已扫码，请在手机上点击「确认登录」');
-        case QuarkQrStatus.confirmed:
-          _completed = true;
-          _pollTimer?.cancel();
-          Navigator.of(context).pop(res.cookie);
-        case QuarkQrStatus.expired:
-          _pollTimer?.cancel();
-          setState(() {
-            _expired = true;
-            _statusText = '二维码已过期，请点击刷新重新生成';
-          });
-        case QuarkQrStatus.error:
-          setState(() => _statusText = res.message);
+  void _schedulePoll(TSession session, int seq) {
+    _pollTimer = Timer(const Duration(seconds: 2), () async {
+      final res = await widget.poll(session);
+      if (!mounted || seq != _sessionSeq) return;
+      switch (res.state) {
+        case _CloudQrState.confirmed:
+          _close(res.cookie);
+          return;
+        case _CloudQrState.pending:
+          _status = widget.pending;
+        case _CloudQrState.scanned:
+          _status = widget.scanned;
+        case _CloudQrState.error when !widget.stopOnError:
+          _status = res.message;
+        case _CloudQrState.expired || _CloudQrState.error:
+          _retry = true;
+          if (widget.stopOnError) {
+            _session = null;
+            _status = res.message.isEmpty ? '二维码已过期或取消' : res.message;
+          } else {
+            _status = '二维码已过期，请点击刷新重新生成';
+          }
       }
-    } finally {
-      _isPolling = false;
-    }
+      setState(() {});
+      if (!_retry) _schedulePoll(session, seq);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('夸克网盘官方扫码登录'),
-      content: SizedBox(
-        width: 300,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 224,
-              height: 224,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              alignment: Alignment.center,
-              child: _loading
-                  ? const CircularProgressIndicator(color: CupoColors.red)
-                  : (_session != null
-                      ? QrImageView(
-                          data: _session!.qrUrl,
-                          version: QrVersions.auto,
-                          size: 200,
-                          backgroundColor: Colors.white,
-                        )
-                      : const Icon(
-                          Icons.error_outline_rounded,
-                          color: CupoColors.red,
-                          size: 48,
-                        )),
-            ),
-            const SizedBox(height: 14),
-            Text(
-              _statusText,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: CupoColors.textPrimary,
-                fontSize: 13.5,
-              ),
-            ),
-            if (_expired) ...[
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: _initQrSession,
-                icon: const Icon(Icons.refresh_rounded, size: 17),
-                label: const Text('刷新二维码'),
-              ),
-            ],
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          autofocus: true,
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('关闭'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Zero-AppKey official Baidu Passport QR login modal with 2s polling & TV D-Pad close.
-class _BaiduQrLoginDialog extends StatefulWidget {
-  const _BaiduQrLoginDialog({required this.baiduEngine});
-
-  final BaiduDriveEngine baiduEngine;
-
-  @override
-  State<_BaiduQrLoginDialog> createState() => _BaiduQrLoginDialogState();
-}
-
-class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
-  BaiduQrSession? _session;
-  String _statusText = '正在生成百度网盘官方登录二维码...';
-  bool _loading = true;
-  bool _expired = false;
-  bool _isPolling = false;
-  bool _completed = false;
-  int _sessionSeq = 0;
-  Timer? _pollTimer;
-
-  @override
-  void initState() {
-    super.initState();
-    _initQrSession();
-  }
-
-  @override
-  void dispose() {
-    _pollTimer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _initQrSession() async {
-    _pollTimer?.cancel();
-    final seq = ++_sessionSeq;
-    setState(() {
-      _loading = true;
-      _expired = false;
-      _completed = false;
-      _isPolling = false;
-      _statusText = '正在生成百度网盘官方登录二维码...';
-    });
-
-    try {
-      final session = await widget.baiduEngine.createQrLoginSession();
-      if (!mounted || _completed || seq != _sessionSeq) return;
-      setState(() {
-        _session = session;
-        _loading = false;
-        _statusText = '请使用手机百度 / 百度网盘 App 扫描下方二维码';
-      });
-      _pollTimer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _pollStatus(),
-      );
-    } catch (e) {
-      if (!mounted || _completed || seq != _sessionSeq) return;
-      setState(() {
-        _loading = false;
-        _expired = true;
-        _statusText = '生成二维码失败：$e';
-      });
-    }
-  }
-
-  Future<void> _pollStatus() async {
     final session = _session;
-    if (_isPolling || _completed || session == null || !mounted) return;
-    _isPolling = true;
-    final seq = _sessionSeq;
-    try {
-      final res = await widget.baiduEngine.pollQrLogin(session);
-      if (!mounted || _completed || seq != _sessionSeq) return;
-
-      switch (res.status) {
-        case BaiduQrStatus.pending:
-          setState(() => _statusText = '请使用手机百度 / 百度网盘 App 扫描下方二维码');
-        case BaiduQrStatus.scanned:
-          setState(() => _statusText = '已扫码，请在手机端点击「确认登录」');
-        case BaiduQrStatus.confirmed:
-          _completed = true;
-          _pollTimer?.cancel();
-          Navigator.of(context).pop(res.cookie);
-        case BaiduQrStatus.expired:
-          _pollTimer?.cancel();
-          setState(() {
-            _expired = true;
-            _statusText = '二维码已过期，请点击刷新重新生成';
-          });
-        case BaiduQrStatus.error:
-          setState(() => _statusText = res.message);
-      }
-    } finally {
-      _isPolling = false;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
     return CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.escape): () =>
-            Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.browserBack): () =>
-            Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.goBack): () =>
-            Navigator.of(context).pop(),
+      bindings: {
+        for (final key in [
+          LogicalKeyboardKey.escape,
+          LogicalKeyboardKey.browserBack,
+          LogicalKeyboardKey.goBack,
+        ])
+          SingleActivator(key): () => _close(),
       },
       child: AlertDialog(
-        title: const Text('百度网盘官方扫码登录（零 AppKey）'),
+        scrollable: true,
+        title: Text(widget.title),
         content: SizedBox(
           width: 300,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (widget.headerBuilder != null) widget.headerBuilder!(_start),
               Container(
                 width: 224,
                 height: 224,
@@ -2668,39 +2461,22 @@ class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
                   borderRadius: BorderRadius.circular(16),
                 ),
                 alignment: Alignment.center,
-                child: _loading
-                    ? const CircularProgressIndicator(color: CupoColors.red)
-                    : (_session != null
-                        ? Image.network(
-                            _session!.qrImageUrl,
-                            width: 200,
-                            height: 200,
-                            fit: BoxFit.contain,
-                            errorBuilder: (_, _, _) => const Icon(
-                              Icons.qr_code_2_rounded,
-                              color: CupoColors.red,
-                              size: 64,
-                            ),
-                          )
-                        : const Icon(
-                            Icons.error_outline_rounded,
-                            color: CupoColors.red,
-                            size: 48,
-                          )),
+                child: session != null
+                    ? widget.qrBuilder(session)
+                    : _retry
+                    ? const Icon(Icons.error_outline_rounded, color: CupoColors.red, size: 48)
+                    : const CircularProgressIndicator(color: CupoColors.red),
               ),
               const SizedBox(height: 14),
               Text(
-                _statusText,
+                _status,
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 13.5,
-                ),
+                style: const TextStyle(color: CupoColors.textPrimary, fontSize: 13.5),
               ),
-              if (_expired) ...[
+              if (_retry) ...[
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
-                  onPressed: _initQrSession,
+                  onPressed: _start,
                   icon: const Icon(Icons.refresh_rounded, size: 17),
                   label: const Text('刷新二维码'),
                 ),
@@ -2708,13 +2484,7 @@ class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
             ],
           ),
         ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('关闭'),
-          ),
-        ],
+        actions: [TextButton(autofocus: true, onPressed: () => _close(), child: const Text('关闭'))],
       ),
     );
   }
@@ -3057,136 +2827,6 @@ class _PasteJsonImportDialogState extends State<_PasteJsonImportDialog> {
           label: const Text('一键解析导入'),
         ),
       ],
-    );
-  }
-}
-
-
-class _Cloud115QrLoginDialog extends StatefulWidget {
-  const _Cloud115QrLoginDialog({required this.engine});
-  final Cloud115DriveEngine engine;
-
-  @override
-  State<_Cloud115QrLoginDialog> createState() => _Cloud115QrLoginDialogState();
-}
-
-class _Cloud115QrLoginDialogState extends State<_Cloud115QrLoginDialog> {
-  Cloud115QrApp _app = Cloud115QrApp.alipaymini;
-  Cloud115QrSession? _session;
-  int _sessionSeq = 0;
-  Timer? _timer;
-  bool _retry = false;
-  String _status = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _start();
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  void _close([String? cookie]) {
-    _timer?.cancel();
-    _sessionSeq++;
-    Navigator.of(context).pop(cookie);
-  }
-
-  Future<void> _start() async {
-    final seq = ++_sessionSeq;
-    _timer?.cancel();
-    setState(() {
-      _session = null;
-      _retry = false;
-      _status = '正在生成二维码...';
-    });
-    try {
-      final session = await widget.engine.createQrLoginSession(app: _app);
-      if (!mounted || seq != _sessionSeq) return;
-      setState(() {
-        _session = session;
-        _status = '请用手机 115 App 扫码';
-      });
-      _schedulePoll(session, seq);
-    } on Cloud115DriveException catch (e) {
-      if (!mounted || seq != _sessionSeq) return;
-      setState(() {
-        _retry = true;
-        _status = e.message;
-      });
-    }
-  }
-
-  void _schedulePoll(Cloud115QrSession session, int seq) {
-    _timer = Timer(const Duration(seconds: 2), () async {
-      final res = await widget.engine.pollQrLogin(session);
-      if (!mounted || seq != _sessionSeq) return;
-      if (res.status == Cloud115QrStatus.confirmed) {
-        _close(res.cookie);
-        return;
-      }
-      setState(() {
-        if (res.status == Cloud115QrStatus.scanned) {
-          _status = '已扫码，请在手机上确认登录';
-        } else if (res.status == Cloud115QrStatus.expired ||
-            res.status == Cloud115QrStatus.error) {
-          _retry = true;
-          _session = null;
-          _status = res.message.isEmpty ? '二维码已过期或取消' : res.message;
-        }
-      });
-      if (!_retry) _schedulePoll(session, seq);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return CallbackShortcuts(
-      bindings: {
-        for (final key in [LogicalKeyboardKey.escape,
-          LogicalKeyboardKey.browserBack, LogicalKeyboardKey.goBack])
-          SingleActivator(key): () => _close(),
-      },
-      child: AlertDialog(
-        scrollable: true,
-        title: const Text('115 网盘官方扫码登录'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DropdownButton<Cloud115QrApp>(
-              value: _app,
-              items: [
-                for (final app in Cloud115QrApp.values)
-                  DropdownMenuItem(value: app, child: Text(app.label)),
-              ],
-              onChanged: (app) {
-                if (app == null || app == _app) return;
-                _app = app;
-                _start();
-              },
-            ),
-            Text(_app == Cloud115QrApp.alipaymini
-                ? '默认通道不影响手机和网页端登录'
-                : '同一通道已登录的设备可能会退出'),
-            const SizedBox(height: 12),
-            if (_session != null)
-              QrImageView(data: _session!.qrUrl, size: 220, backgroundColor: Colors.white)
-            else if (!_retry)
-              const CircularProgressIndicator(),
-            const SizedBox(height: 12),
-            Text(_status, textAlign: TextAlign.center),
-            if (_retry)
-              OutlinedButton(onPressed: _start, child: const Text('刷新二维码')),
-          ],
-        ),
-        actions: [
-          TextButton(autofocus: true, onPressed: () => _close(), child: const Text('关闭')),
-        ],
-      ),
     );
   }
 }

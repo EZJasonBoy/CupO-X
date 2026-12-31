@@ -76,31 +76,16 @@ class PosterCard extends StatefulWidget {
     for (final src in playSources) {
       var foundOnSrc = false;
       for (final ep in src.episodes) {
-        final p = ep.panProvider.isNotEmpty
-            ? switch (ep.panProvider) {
-                'quark' => PanProvider.quark,
-                'uc' => PanProvider.uc,
-                'cloud115' => PanProvider.cloud115,
-                'baidu' => PanProvider.baidu,
-                _ => PanResolver.detectProvider(ep.url),
-              }
-            : PanResolver.detectProvider(ep.url);
+        final p = PanProvider.fromId(ep.panProvider) ?? PanResolver.detectProvider(ep.url);
         if (p != null) {
           foundOnSrc = true;
-          addProvider(switch (p) {
-            PanProvider.quark => '夸克',
-            PanProvider.uc => 'UC',
-            PanProvider.cloud115 => '115',
-            PanProvider.baidu => '百度',
-          });
+          addProvider(p.shortBadge);
         }
       }
       if (!foundOnSrc) {
-        final lowerName = src.name.toLowerCase();
-        if (lowerName.contains('夸克')) addProvider('夸克');
-        if (lowerName.contains('uc')) addProvider('UC');
-        if (lowerName.contains('115')) addProvider('115');
-        if (lowerName.contains('百度')) addProvider('百度');
+        for (final p in PanProvider.detectAllFromName(src.name)) {
+          addProvider(p.shortBadge);
+        }
       }
     }
 
