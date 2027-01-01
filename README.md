@@ -10,9 +10,9 @@
 
 > [!IMPORTANT]
 > **首次上手必看（4 条高频避坑）**
-> 1. **电视 / 盒子怎么选 APK**：海信 / 小米 / 当贝等**老款 32 位系统 Android TV** 请下载 `CupO-X-v1.0.22-android-armeabi_v7a.apk`（选错 `arm64_v8a` 会提示解析失败 / 应用未安装；已开启 V1+V2 双重签名加固小米旧电视兼容性）；新款手机与 64 位 TV 盒子下载 `arm64_v8a.apk`。
+> 1. **电视 / 盒子怎么选 APK**：海信 / 小米 / 当贝等**老款 32 位系统 Android TV** 请下载 `CupO-X-v*-android-armeabi_v7a.apk`（选错 `arm64_v8a` 会提示解析失败 / 应用未安装；已开启 V1+V2 双重签名加固小米旧电视兼容性）；新款手机与 64 位 TV 盒子下载 `arm64_v8a.apk`。
 > 2. **为什么打开没有片源 & 10 秒扫码导源**：公开版为纯净开源空壳，**0 内置影视/直播源**；首次打开后在**首页 / 搜索 / 直播 / 设置**点击「**手机扫码导源**」，手机连同一 Wi-Fi 扫码即可 10 秒推送 **CatVodOpen 猫源 (`.js`)**、TVBox JSON 订阅、网盘站或 M3U / TXT 直播源（原生兼容 UTF-8 与 GBK 编码）。
-> 3. **想跑 Android 传统 `.jar` 源**：CupO-X 专注跨平台原生引擎（不支持安卓 `.jar`/`.dex` 爬虫）；若需运行 `.jar` 加密源或 2GB 小内存老电视专属优化，请移步隔壁原生 Android TV 仓库 **[kbykb/CupO](https://github.com/kbykb/CupO)**。
+> 3. **Android / TV 端源格式说明（不支持 `.jar` 与 Node 后端包）**：CupO-X 移动端与 Android TV 推荐导入 **苹果 CMS（MacCMS JSON）接口、纯 `.js` 猫源（CatVodOpen / DRPY）或网盘站点源**；需要本地 `Node.js` 运行时拉起的 CatPaw 聚合服务包仅限桌面端（macOS / Windows）使用；若确实需要运行传统 Android `.jar`（`.dex`）加密爬虫源或 2GB 小内存老电视专属优化，请移步隔壁原生 Android TV 仓库 **[kbykb/CupO](https://github.com/kbykb/CupO)**。
 > 4. **老版本升级提示（固定正式签名）**：`v1.0.19+` 起 Android / TV 端已启用**永久固定正式签名**；若您之前安装过 `v1.0.18` 及更早版本，首次升级需**先卸载旧版安装一次**，后续全版本均支持在「设置 → 检查更新」经国内加速镜像一键覆盖更新。
 
 <p align="center">
