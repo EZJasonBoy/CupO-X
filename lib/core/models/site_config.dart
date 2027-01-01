@@ -4,7 +4,9 @@ enum SiteType {
   cmsJson,
   cmsXml,
   panHtml,
-  catvodJs;
+  catvodJs,
+  appYsV2,
+  xbpq;
 
   String toJsonValue() => name;
 
@@ -16,6 +18,10 @@ enum SiteType {
         return SiteType.panHtml;
       case 'catvodJs':
         return SiteType.catvodJs;
+      case 'appYsV2':
+        return SiteType.appYsV2;
+      case 'xbpq':
+        return SiteType.xbpq;
       case 'cmsJson':
       default:
         return SiteType.cmsJson;
@@ -52,6 +58,8 @@ class SiteConfig {
   final int order;
   final bool enabled;
 
+  bool get isAppYsV2 => type == SiteType.appYsV2;
+  bool get isXbpq => type == SiteType.xbpq;
   bool get isPanSite => type == SiteType.panHtml;
   bool get isCatvodJs => type == SiteType.catvodJs;
 
@@ -363,21 +371,31 @@ class MultiRepoConfig {
 }
 
 class SubscriptionImportResult {
+  static const String kJarCompatNotice = '检测到 JAR 源，已做兼容处理';
+  static const Duration kJarCompatToastDuration = Duration(milliseconds: 2800);
+
   const SubscriptionImportResult({
     this.sites = const [],
     this.lives = const [],
     this.skippedJarCount = 0,
+    this.adaptedJarCount = 0,
     this.skippedPythonCount = 0,
     this.warnings = const [],
     this.multiRepo,
   });
 
-  SubscriptionImportResult withSelection(MultiRepoConfig? config,
-          {List<String>? messages, int? skippedPython, List<SiteConfig>? effectiveSites}) =>
+  SubscriptionImportResult withSelection(
+    MultiRepoConfig? config, {
+    List<String>? messages,
+    int? skippedPython,
+    int? adaptedJar,
+    List<SiteConfig>? effectiveSites,
+  }) =>
       SubscriptionImportResult(
           sites: effectiveSites ?? sites,
           lives: lives,
           skippedJarCount: skippedJarCount,
+          adaptedJarCount: adaptedJar ?? adaptedJarCount,
           skippedPythonCount: skippedPython ?? skippedPythonCount,
           warnings: messages ?? warnings,
           multiRepo: config);
@@ -385,6 +403,9 @@ class SubscriptionImportResult {
   final List<SiteConfig> sites;
   final List<LiveSourceConfig> lives;
   final int skippedJarCount;
+  final int adaptedJarCount;
+  bool get hasJarCompatibilityApplied =>
+      sites.isNotEmpty && (adaptedJarCount > 0 || skippedJarCount > 0);
   final int skippedPythonCount;
   bool get usable => sites.isNotEmpty || lives.isNotEmpty;
   String get loadSummary {
@@ -393,7 +414,8 @@ class SubscriptionImportResult {
       final live = lives.isEmpty ? '' : '已切换 ${lives.length} 个直播源，';
       return '$live当前线路无可用跨平台点播站$skipped，已保留原有点播列表';
     }
-    return '加载 ${sites.length} 个站源，${lives.isEmpty ? '直播沿用原列表' : '同步 ${lives.length} 个直播源'}$skipped';
+    if (hasJarCompatibilityApplied) return kJarCompatNotice;
+    return '加载 ${sites.length} 个站源，${lives.isEmpty ? '直播沿用原列表' : '同步 ${lives.length} 个直播源'}';
   }
 
   final List<String> warnings;
@@ -407,6 +429,7 @@ class SubscriptionImportResult {
         'sites': sites.map((s) => s.toJson()).toList(),
         'lives': lives.map((l) => l.toJson()).toList(),
         'skippedJarCount': skippedJarCount,
+        'adaptedJarCount': adaptedJarCount,
         'skippedPythonCount': skippedPythonCount,
         'warnings': warnings,
         if (multiRepo != null) 'multiRepo': multiRepo!.toJson(),
@@ -445,6 +468,7 @@ class SubscriptionImportResult {
       sites: sites,
       lives: lives,
       skippedPythonCount: (json['skippedPythonCount'] as num?)?.toInt() ?? 0,
+      adaptedJarCount: (json['adaptedJarCount'] as num?)?.toInt() ?? 0,
       skippedJarCount: json['skippedJarCount'] is num
           ? (json['skippedJarCount'] as num).toInt()
           : 0,

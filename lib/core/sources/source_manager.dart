@@ -19,14 +19,17 @@ import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/season_matcher.dart';
 import '../utils/title_cleaner.dart';
+import 'app_ys_v2_engine.dart';
 import 'catpaw_bundle_host.dart';
 import 'catvod_js_engine.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
+import 'jar_compat_extractor.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
 import 'pinyin_suggest_service.dart';
 import 'subscription_loader.dart';
+import 'xbpq_engine.dart';
 
 typedef _CatalogSnapshot = ({
   String url,
@@ -46,6 +49,8 @@ class SourceManager extends ChangeNotifier {
     LanHistorySync? lanHistorySync,
     HttpClient? httpClient,
     CmsSourceEngine? cmsEngine,
+    AppYsV2Engine? appYsV2Engine,
+    XbpqEngine? xbpqEngine,
     CatVodJsEngine? catvodJsEngine,
     PanSiteEngine? panSiteEngine,
     PanResolver? panResolver,
@@ -57,6 +62,8 @@ class SourceManager extends ChangeNotifier {
     UpdateService? updateService,
   }) : lanHistorySync = lanHistorySync ?? LanHistorySync(storage),
        _http = httpClient ?? HttpClient() {
+    _appYsV2Engine = appYsV2Engine ?? AppYsV2Engine(httpClient: _http);
+    _xbpqEngine = xbpqEngine ?? XbpqEngine(httpClient: _http);
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _catvodJsEngine = catvodJsEngine ?? CatVodJsEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -85,6 +92,8 @@ class SourceManager extends ChangeNotifier {
   final StorageService storage;
   final LanHistorySync lanHistorySync;
   final HttpClient _http;
+  late final AppYsV2Engine _appYsV2Engine;
+  late final XbpqEngine _xbpqEngine;
   late final CmsSourceEngine _cmsEngine;
   late final CatVodJsEngine _catvodJsEngine;
   late final PanSiteEngine _panSiteEngine;
@@ -415,11 +424,12 @@ class SourceManager extends ChangeNotifier {
         final indices = preferredRouteIndex == null
             ? Iterable<int>.generate(routes.length)
             : [preferredRouteIndex];
+        final budget = JarExtBudget();
         for (final index in indices) {
           final route = routes[index];
           try {
-            final result =
-                await _loadRoute(route, index, routes, storeHouseIndex);
+            final result = await _loadRoute(
+                route, index, routes, storeHouseIndex, extBudget: budget);
             if (id != _operation) return _obsolete;
             if (result.usable) {
               return result.withSelection(result.multiRepo,
@@ -443,11 +453,11 @@ class SourceManager extends ChangeNotifier {
       });
 
   Future<SubscriptionImportResult> _loadRoute(RepoRouteItem route, int index,
-      List<RepoRouteItem> routes, int warehouse) async {
+      List<RepoRouteItem> routes, int warehouse, {JarExtBudget? extBudget}) async {
     final current = _multiRepoConfig!;
     final sh = warehouse >= 0 ? current.storeHouses[warehouse] : null;
     final loaded = await _subscriptionLoader.loadFromUrl(route.url,
-        depth: sh == null ? 1 : 2);
+        depth: sh == null ? 1 : 2, extBudget: extBudget);
     if (!loaded.usable) return loaded.withSelection(current);
     return loaded.withSelection(current.copyWith(
       activeStoreHouseIndex: warehouse,
@@ -788,6 +798,10 @@ class SourceManager extends ChangeNotifier {
         fresh = await _catvodJsEngine.fetchHome(site);
       } else if (site.type == SiteType.panHtml) {
         fresh = await _panSiteEngine.fetchHome(site);
+      } else if (site.isAppYsV2) {
+        fresh = await _appYsV2Engine.fetchHome(site);
+      } else if (site.isXbpq) {
+        fresh = await _xbpqEngine.fetchHome(site);
       } else {
         fresh = await _cmsEngine.fetchHome(site);
       }
@@ -817,6 +831,10 @@ class SourceManager extends ChangeNotifier {
   }) async {
     final site = siteOverride ?? activeSite;
     if (site == null) return BrowseFilterSelection.defaultGroups;
+    if (site.isAppYsV2) {
+      final groups = _appYsV2Engine.getCategoryFilters(site.sourceId, category.typeId);
+      return groups.isEmpty ? BrowseFilterSelection.defaultGroups : groups;
+    }
     if (site.type == SiteType.catvodJs &&
         !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
       final groups = _catvodJsEngine.getCategoryFilters(site.key, category.typeId);
@@ -881,6 +899,12 @@ class SourceManager extends ChangeNotifier {
         filters: filters,
       );
     }
+    if (site.isAppYsV2) {
+      return _appYsV2Engine.fetchCategory(site, typeId, page: page, filters: filters);
+    }
+    if (site.isXbpq) {
+      return _xbpqEngine.fetchCategory(site, typeId, page: page, filters: filters);
+    }
     return _cmsEngine.fetchCategory(
       site,
       typeId,
@@ -905,6 +929,8 @@ class SourceManager extends ChangeNotifier {
           item.id,
           fallbackTitle: item.title,
         ),
+        SiteType.appYsV2 => await _appYsV2Engine.fetchDetail(site, item.id),
+        SiteType.xbpq => await _xbpqEngine.fetchDetail(site, item.id),
         SiteType.panHtml => await _panSiteEngine.fetchDetail(site, item.id),
         SiteType.cmsJson || SiteType.cmsXml =>
           await _cmsEngine.fetchDetail(site, item.id),
@@ -988,6 +1014,23 @@ class SourceManager extends ChangeNotifier {
     final effectiveSiteKey =
         (siteKey != null && siteKey.trim().isNotEmpty) ? siteKey.trim() : episode.siteKey;
     final site = effectiveSiteKey.isNotEmpty ? _findSiteByKey(effectiveSiteKey) : null;
+    if (site != null && (site.isAppYsV2 || site.isXbpq)) {
+      final stream = site.isXbpq
+          ? await _xbpqEngine.resolvePlay(site, episode)
+          : await _appYsV2Engine.resolvePlay(site, episode);
+      if (stream != null) {
+        final pan = stream.url == unwrappedUrl
+            ? null
+            : PanResolver.parsePanUrl(stream.url, fallbackPasscode: episode.passcode);
+        if (pan != null) {
+          return _panResolver.resolvePlayableStream(episode.copyWith(
+            url: pan.canonicalUrl, passcode: pan.passcode, panProvider: pan.provider.id,
+          ));
+        }
+        return isCloudDriveDirectStreamUrl(stream.url)
+            ? stream.copyWith(useLocalProxy: true) : stream;
+      }
+    }
     if (site != null && site.type == SiteType.catvodJs) {
       final effectiveFlag =
           (playFlag != null && playFlag.trim().isNotEmpty) ? playFlag.trim() : episode.playFlag;
@@ -1167,6 +1210,8 @@ class SourceManager extends ChangeNotifier {
           final raw = await request.run(
               () => switch (site.type) {
                     SiteType.catvodJs => _catvodJsEngine.search(site, kw),
+                    SiteType.appYsV2 => _appYsV2Engine.search(site, kw),
+                    SiteType.xbpq => _xbpqEngine.search(site, kw),
                     SiteType.panHtml => _panSiteEngine.search(site, kw),
                     SiteType.cmsJson ||
                     SiteType.cmsXml =>

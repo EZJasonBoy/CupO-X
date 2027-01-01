@@ -215,7 +215,7 @@ class CmsSourceEngine {
     if (rawList is List) {
       for (final entry in rawList) {
         if (entry is! Map) continue;
-        final item = _parseJsonVod(Map<String, dynamic>.from(entry), site);
+        final item = parseJsonVod(Map<String, dynamic>.from(entry), site);
         if (item != null) items.add(item);
       }
     }
@@ -401,7 +401,8 @@ class CmsSourceEngine {
     return trimmed;
   }
 
-  VodItem? _parseJsonVod(Map<String, dynamic> map, SiteConfig site) {
+  static VodItem? parseJsonVod(Map map, SiteConfig site,
+      {List<PlaySource>? playSources}) {
     final id = (map['vod_id'] ?? '').toString().trim();
     final title = (map['vod_name'] ?? '').toString().trim();
     if (id.isEmpty || title.isEmpty) return null;
@@ -423,7 +424,7 @@ class CmsSourceEngine {
 
     final playFrom = (map['vod_play_from'] ?? '').toString();
     final playUrl = (map['vod_play_url'] ?? '').toString();
-    final playSources = parsePlaySources(playFrom, playUrl);
+    playSources ??= parsePlaySources(playFrom, playUrl, siteKey: site.key);
 
     return VodItem(
       id: id,

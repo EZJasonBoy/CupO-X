@@ -151,9 +151,8 @@ class _LivePageState extends State<LivePage> {
       readyHint: '手机连同一 Wi-Fi 扫码，切换到「导入直播源」即可推送 M3U / TXT 链接或文本',
       onPushApplied: (_, result) {
         if (!mounted || !result.ok) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('扫码推送成功：${result.message}')),
-        );
+        showCupoSnackBar(context,
+            result.jarCompatApplied ? result.message : '扫码推送成功：${result.message}');
       },
     );
   }

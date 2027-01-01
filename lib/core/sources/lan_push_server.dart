@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../cloud/cloud115_drive.dart';
+import '../models/site_config.dart';
 import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart' as cupo_http;
 import '../utils/network_interfaces.dart';
@@ -70,6 +71,7 @@ class LanPushResult {
   const LanPushResult({
     required this.ok,
     required this.message,
+    this.jarCompatApplied = false,
     this.siteCount = 0,
     this.liveCount = 0,
     this.importedName = '',
@@ -80,6 +82,7 @@ class LanPushResult {
 
   final bool ok;
   final String message;
+  final bool jarCompatApplied;
   final int siteCount;
   final int liveCount;
   final String importedName;
@@ -108,6 +111,41 @@ class LanPushServer {
   static const String tokenHeaderName = 'x-cupo-token';
   static const String tokenQueryParam = 'token';
   static const int _pairTokenRandomBytes = 24;
+
+  static LanPushResult _subscriptionResult(
+      SubscriptionImportResult res, String emptyMessage) {
+    final multi = res.multiRepo;
+    if (res.sites.isEmpty && res.lives.isEmpty) {
+      if (multi != null && multi.isMultiRepo) {
+        final hint = res.isAndroidJarOnly
+            ? SubscriptionLoader.kAndroidJarOnlyMessage
+            : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
+        return LanPushResult(
+          ok: true,
+          message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
+        );
+      }
+      return LanPushResult(
+        ok: false,
+        message: res.isAndroidJarOnly
+            ? SubscriptionLoader.kAndroidJarOnlyMessage
+            : emptyMessage,
+        statusCode: HttpStatus.badRequest,
+      );
+    }
+    final msg = res.hasJarCompatibilityApplied
+        ? SubscriptionLoader.kJarCompatAppliedMessage
+        : (multi != null && multi.isMultiRepo)
+        ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
+        : '已导入 ${res.loadSummary}';
+    return LanPushResult(
+      ok: true,
+      message: msg,
+      jarCompatApplied: res.hasJarCompatibilityApplied,
+      siteCount: res.sites.length,
+      liveCount: res.lives.length,
+    );
+  }
 
   final LanPushHandler onPush;
   final Future<String> Function()? crashReportProvider;
@@ -232,34 +270,7 @@ class LanPushServer {
         }
         try {
           final res = await manager.importSubscription(value);
-          final multi = res.multiRepo;
-          if (res.sites.isEmpty && res.lives.isEmpty) {
-            if (multi != null && multi.isMultiRepo) {
-              final hint = res.isAndroidJarOnly
-                  ? SubscriptionLoader.kAndroidJarOnlyMessage
-                  : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
-              return LanPushResult(
-                ok: true,
-                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
-              );
-            }
-            return LanPushResult(
-              ok: false,
-              message: res.isAndroidJarOnly
-                  ? SubscriptionLoader.kAndroidJarOnlyMessage
-                  : '订阅解析完成，但未发现可用的跨平台站源或直播源',
-              statusCode: HttpStatus.badRequest,
-            );
-          }
-          final msg = (multi != null && multi.isMultiRepo)
-              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
-              : '已导入 ${res.loadSummary}';
-          return LanPushResult(
-            ok: true,
-            message: msg,
-            siteCount: res.sites.length,
-            liveCount: res.lives.length,
-          );
+          return _subscriptionResult(res, '订阅解析完成，但未发现可用的跨平台站源或直播源');
         } catch (e) {
           return LanPushResult(
             ok: false,
@@ -272,34 +283,7 @@ class LanPushServer {
       case LanPushType.subscriptionJson:
         try {
           final res = await manager.importSubscriptionText(value);
-          final multi = res.multiRepo;
-          if (res.sites.isEmpty && res.lives.isEmpty) {
-            if (multi != null && multi.isMultiRepo) {
-              final hint = res.isAndroidJarOnly
-                  ? SubscriptionLoader.kAndroidJarOnlyMessage
-                  : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
-              return LanPushResult(
-                ok: true,
-                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
-              );
-            }
-            return LanPushResult(
-              ok: false,
-              message: res.isAndroidJarOnly
-                  ? SubscriptionLoader.kAndroidJarOnlyMessage
-                  : 'JSON 内容中未找到有效的站源或直播源',
-              statusCode: HttpStatus.badRequest,
-            );
-          }
-          final msg = (multi != null && multi.isMultiRepo)
-              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
-              : '已导入 ${res.loadSummary}';
-          return LanPushResult(
-            ok: true,
-            message: msg,
-            siteCount: res.sites.length,
-            liveCount: res.lives.length,
-          );
+          return _subscriptionResult(res, 'JSON 内容中未找到有效的站源或直播源');
         } catch (e) {
           return LanPushResult(
             ok: false,

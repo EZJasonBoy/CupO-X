@@ -567,9 +567,8 @@ class SearchPageState extends State<SearchPage> {
       readyHint: '手机连同一 Wi-Fi 扫码，即可一键推送 TVBox 订阅、网盘目录站或 CMS 站源',
       onPushApplied: (_, result) {
         if (!mounted || !result.ok) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('扫码导源成功：${result.message}')),
-        );
+        showCupoSnackBar(context,
+            result.jarCompatApplied ? result.message : '扫码导源成功：${result.message}');
       },
     );
   }

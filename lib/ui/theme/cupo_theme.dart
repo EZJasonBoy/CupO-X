@@ -1,6 +1,20 @@
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/models/site_config.dart';
+
+void showCupoSnackBar(BuildContext context, String message, {Duration? duration}) {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger == null) return;
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(SnackBar(
+    content: Text(message),
+    duration: duration ?? (message == SubscriptionImportResult.kJarCompatNotice
+        ? SubscriptionImportResult.kJarCompatToastDuration
+        : const Duration(seconds: 4)),
+  ));
+}
+
 /// Unified CupO-X Obsidian Cinema design tokens and Material theme.
 abstract final class CupoColors {
   static const Color canvas = Color(0xFF0A0B0E);

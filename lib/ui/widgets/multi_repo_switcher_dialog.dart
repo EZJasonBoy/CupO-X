@@ -291,8 +291,9 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
       final switched = inspected.directResult!;
       _loadingStoreHouse = false;
       if (switched.sites.isNotEmpty || switched.lives.isNotEmpty) {
-        final msg =
-            '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，${switched.loadSummary}';
+        final msg = switched.hasJarCompatibilityApplied
+            ? SubscriptionLoader.kJarCompatAppliedMessage
+            : '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，${switched.loadSummary}';
         Navigator.of(context).pop(msg);
         return;
       }
@@ -357,7 +358,9 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
       if (res.sites.isNotEmpty || res.lives.isNotEmpty) {
         final label = res.multiRepo?.displayLabel ?? route.name;
         Navigator.of(context).pop(
-          '已切换至「$label」，${res.loadSummary}',
+          res.hasJarCompatibilityApplied
+              ? SubscriptionLoader.kJarCompatAppliedMessage
+              : '已切换至「$label」，${res.loadSummary}',
         );
         return;
       }
@@ -412,7 +415,9 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
           _statusMessage = '刷新失败，保留原站源。${res.warnings.firstOrNull ?? ''}';
           _statusIsError = true;
         } else {
-          _statusMessage = '已刷新多仓列表，当前${res.loadSummary}';
+          _statusMessage = res.hasJarCompatibilityApplied
+              ? SubscriptionLoader.kJarCompatAppliedMessage
+              : '已刷新多仓列表，当前${res.loadSummary}';
           _statusIsError = false;
         }
       });

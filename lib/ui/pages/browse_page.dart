@@ -599,7 +599,7 @@ class BrowsePageState extends State<BrowsePage> {
       sourceManager: widget.sourceManager,
     );
     if (!mounted || msg == null || msg.isEmpty) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    showCupoSnackBar(context, msg);
   }
 
   void _onScroll() {

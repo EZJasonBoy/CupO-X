@@ -10,6 +10,7 @@ import '../utils/json_comment_stripper.dart';
 import '../utils/title_cleaner.dart';
 import 'catpaw_bundle_host.dart';
 import 'catvod_dart_fallback.dart' show CatVodCrypto;
+import 'jar_compat_extractor.dart';
 
 /// Result of inspecting a single `storeHouse` warehouse entry before committing
 /// a route switch: either it expands into selectable `routes` (`urls`), or it
@@ -34,8 +35,7 @@ class StoreHouseInspectionResult {
 /// multi-repo, and 2-level `storeHouse` multi-repo), CatVodNode / CatPawOpen
 /// `*.js.md5` & `index.js` aggregate server bundles, single `.js` spiders,
 /// single Apple CMS API URLs, or custom pan-directory HTML sites.
-/// Automatically filters and counts unsupported Android `.jar` (`type: 3` +
-/// `csp_*`) spiders without crashing.
+/// Extracts portable site definitions from Android spider configurations.
 class SubscriptionLoader {
   SubscriptionLoader({
     HttpClient? httpClient,
@@ -45,6 +45,9 @@ class SubscriptionLoader {
         _catPawHost = catPawHost ?? CatPawBundleHost.shared,
         _isMobilePlatform =
             isMobilePlatform ?? (Platform.isIOS || Platform.isAndroid);
+
+  static const String kJarCompatAppliedMessage =
+      SubscriptionImportResult.kJarCompatNotice;
 
   /// Friendly cross-platform hint shown whenever a selected route contains
   /// exclusively Android-only `.jar` spiders and zero cross-platform sites.
@@ -64,6 +67,7 @@ class SubscriptionLoader {
     String rawUrl, {
     int depth = 0,
     Set<String>? visited,
+    JarExtBudget? extBudget,
     String? preferredStoreHouseUrl,
     String? preferredStoreHouseName,
     String? preferredRouteUrl,
@@ -141,6 +145,7 @@ class SubscriptionLoader {
         url: body.url,
         depth: depth,
         seen: seen,
+        extBudget: extBudget ?? JarExtBudget(),
         preferredStoreHouseUrl: preferredStoreHouseUrl,
         preferredStoreHouseName: preferredStoreHouseName,
         preferredRouteUrl: preferredRouteUrl,
@@ -275,6 +280,7 @@ class SubscriptionLoader {
     required String url,
     required int depth,
     required Set<String> seen,
+    required JarExtBudget extBudget,
     String? preferredStoreHouseUrl,
     String? preferredStoreHouseName,
     String? preferredRouteUrl,
@@ -295,6 +301,7 @@ class SubscriptionLoader {
             rootUrl: url,
             depth: depth,
             visited: seen,
+            extBudget: extBudget,
             preferredStoreHouseUrl: preferredStoreHouseUrl,
             preferredStoreHouseName: preferredStoreHouseName,
             preferredRouteUrl: preferredRouteUrl,
@@ -307,6 +314,7 @@ class SubscriptionLoader {
             rootUrl: url,
             depth: depth,
             visited: seen,
+            extBudget: extBudget,
             preferredRouteUrl: preferredRouteUrl,
             preferredRouteName: preferredRouteName,
           );
@@ -314,7 +322,7 @@ class SubscriptionLoader {
       }
     }
 
-    return _mapRoot(decoded, baseUrl: url);
+    return _loadRoot(decoded, url, extBudget);
   }
 
   /// Loads subscription content from pasted/pushed raw text. Automatically
@@ -332,6 +340,7 @@ class SubscriptionLoader {
         url: url,
         depth: 0,
         seen: {if (url.isNotEmpty) url},
+        extBudget: JarExtBudget(),
         preferredStoreHouseUrl: preferredStoreHouseUrl,
         preferredStoreHouseName: preferredStoreHouseName,
         preferredRouteUrl: preferredRouteUrl,
@@ -485,7 +494,7 @@ class SubscriptionLoader {
       }
     }
 
-    final parsed = feed ?? _mapRoot(decoded, baseUrl: body.url);
+    final parsed = feed ?? await _loadRoot(decoded, body.url, JarExtBudget());
     return StoreHouseInspectionResult(
       storeHouse: storeHouse,
       directResult: parsed,
@@ -534,6 +543,7 @@ class SubscriptionLoader {
     required String rootUrl,
     required int depth,
     required Set<String> visited,
+    required JarExtBudget extBudget,
     String? preferredStoreHouseUrl,
     String? preferredStoreHouseName,
     String? preferredRouteUrl,
@@ -567,6 +577,7 @@ class SubscriptionLoader {
           sh.url,
           depth: depth + 1,
           visited: Set<String>.from(visited),
+          extBudget: extBudget,
           preferredRouteUrl: idx == matchedIdx ? preferredRouteUrl : null,
           preferredRouteName: idx == matchedIdx ? preferredRouteName : null,
         );
@@ -593,6 +604,7 @@ class SubscriptionLoader {
             sites: nested.sites,
             lives: nested.lives,
             skippedJarCount: nested.skippedJarCount,
+            adaptedJarCount: nested.adaptedJarCount,
             skippedPythonCount: skippedPython,
             multiRepo: mergedMulti,
             warnings: [
@@ -644,6 +656,7 @@ class SubscriptionLoader {
     required String rootUrl,
     required int depth,
     required Set<String> visited,
+    required JarExtBudget extBudget,
     String? preferredRouteUrl,
     String? preferredRouteName,
   }) async {
@@ -674,6 +687,7 @@ class SubscriptionLoader {
           route.url,
           depth: depth + 1,
           visited: Set<String>.from(visited),
+          extBudget: extBudget,
         );
         final multi = MultiRepoConfig(
           rootUrl: rootUrl,
@@ -688,6 +702,7 @@ class SubscriptionLoader {
             sites: nested.sites,
             lives: nested.lives,
             skippedJarCount: nested.skippedJarCount,
+            adaptedJarCount: nested.adaptedJarCount,
             skippedPythonCount: skippedPython,
             multiRepo: multi,
             warnings: [
@@ -827,6 +842,7 @@ class SubscriptionLoader {
         sites: parsed.sites,
         lives: parsed.lives,
         skippedJarCount: parsed.skippedJarCount,
+        adaptedJarCount: parsed.adaptedJarCount,
         skippedPythonCount: parsed.skippedPythonCount,
         warnings: [
           '已识别 CatVodNode 聚合包（${HttpClient.maskUserInfoForDisplay(jsUrl)}），加载 ${parsed.sites.length} 个站源',
@@ -898,20 +914,29 @@ class SubscriptionLoader {
   }) {
     final url = HttpClient.normalizeUrl(baseUrl ?? '');
     return _webFeed(rawText, url, 0) ??
-        _mapRoot(_decodeJson(rawText),
-            baseUrl: url, catPawBundleUrl: catPawBundleUrl);
+        _parseRoot(_decodeJson(rawText),
+            baseUrl: url, catPawBundleUrl: catPawBundleUrl).finish();
   }
 
-  SubscriptionImportResult _mapRoot(
+  Future<SubscriptionImportResult> _loadRoot(
+      Object? root, String url, JarExtBudget budget) async {
+    final parsed = _parseRoot(root, baseUrl: url);
+    if (parsed.jars.pendingRemoteExts.isNotEmpty) {
+      await parsed.extractor.resolveRemoteExts(parsed.jars, _http, budget);
+    }
+    return parsed.finish();
+  }
+
+  _ParsedRoot _parseRoot(
     Object? root, {
     String? baseUrl,
     String? catPawBundleUrl,
   }) {
     if (root == null) {
-      return const SubscriptionImportResult(warnings: ['订阅内容为空']);
+      return _ParsedRoot(warnings: ['订阅内容为空']);
     }
     if (root is! Map) {
-      return const SubscriptionImportResult(
+      return _ParsedRoot(
         warnings: ['订阅根节点不是有效的 JSON 对象'],
       );
     }
@@ -926,7 +951,7 @@ class SubscriptionLoader {
         baseUrl.isNotEmpty) {
       final uri = Uri.tryParse(baseUrl);
       final host = uri?.host ?? 'cms_site';
-      return SubscriptionImportResult(
+      return _ParsedRoot(
         sites: [
           SiteConfig(
             key: _makeSiteKey(host, 0),
@@ -941,7 +966,7 @@ class SubscriptionLoader {
     final sites = <SiteConfig>[];
     final lives = <LiveSourceConfig>[];
     final warnings = <String>[];
-    var skippedJarCount = 0;
+    final jars = <JarSiteInput>[];
     var skippedPythonCount = 0;
 
     final rawSitesList = <dynamic>[
@@ -963,14 +988,12 @@ class SubscriptionLoader {
         final jarField = (item['jar'] ?? '').toString().trim();
 
         final spider = api.split(RegExp('[?#]')).first.toLowerCase();
+        final isCsp = spider.startsWith('csp_');
         if (spider.endsWith('.py') ||
             (rawType.toString() == '3' &&
                 (const {'py', 'python', 'csp_python'}.contains(spider) ||
-                    ext
-                        .split(RegExp('[?#]'))
-                        .first
-                        .toLowerCase()
-                        .endsWith('.py')))) {
+                    (!isCsp &&
+                        ext.split(RegExp('[?#]')).first.toLowerCase().endsWith('.py'))))) {
           skippedPythonCount++;
           continue;
         }
@@ -979,8 +1002,22 @@ class SubscriptionLoader {
             api.startsWith('/spider/');
 
         final isJsSite = isCatPawRoute || _isCatvodJsSite(rawType, api, ext);
-        if (!isJsSite && _isUnsupportedAndroidJarSite(rawType, api, jarField)) {
-          skippedJarCount++;
+        final keySeed = rawKey.isNotEmpty ? rawKey : _makeSiteKey(cleanName, i);
+        final searchable = _toBool(item['searchable'], defaultValue: true);
+        final quickSearch = _toBool(item['quickSearch'], defaultValue: true);
+        final enabled = _toBool(item['enabled'], defaultValue: true);
+        if (!isJsSite && JarCompatExtractor.isJarSite(rawType, spider, jarField)) {
+          jars.add(JarSiteInput(
+            rawIndex: i,
+            rawKey: keySeed,
+            cleanName: cleanName,
+            api: spider,
+            rawExt: item['ext'],
+            extString: ext,
+            searchable: searchable,
+            quickSearch: quickSearch,
+            enabled: enabled,
+          ));
           continue;
         }
 
@@ -1017,7 +1054,7 @@ class SubscriptionLoader {
           continue;
         }
 
-        var key = rawKey.isNotEmpty ? rawKey : _makeSiteKey(cleanName, i);
+        var key = keySeed;
         while (!usedKeys.add(key)) {
           key = '${key}_$i';
         }
@@ -1028,11 +1065,11 @@ class SubscriptionLoader {
             name: cleanName.isNotEmpty ? cleanName : key,
             type: siteType,
             apiUrl: resolvedApi,
-            searchable: _toBool(item['searchable'], defaultValue: true),
-            quickSearch: _toBool(item['quickSearch'], defaultValue: true),
+            searchable: searchable,
+            quickSearch: quickSearch,
             ext: ext,
-            order: sites.length,
-            enabled: _toBool(item['enabled'], defaultValue: true),
+            order: i,
+            enabled: enabled,
           ),
         );
       }
@@ -1050,22 +1087,11 @@ class SubscriptionLoader {
     if (skippedPythonCount > 0) {
       warnings.add('已跳过 $skippedPythonCount 个不支持的 Python 爬虫');
     }
-    if (skippedJarCount > 0) {
-      if (sites.isEmpty && lives.isNotEmpty) {
-        warnings.add('已跳过 $skippedJarCount 个安卓 .jar 源，当前线路仅提供直播');
-      } else if (sites.isEmpty) {
-        warnings.add(kAndroidJarOnlyMessage);
-      } else {
-        warnings.add(
-          '已自动跳过 $skippedJarCount 个仅限安卓端的 .jar (csp_*) 站源，保留 ${sites.length} 个全平台原生兼容站源。',
-        );
-      }
-    }
-
-    return SubscriptionImportResult(
+    return _ParsedRoot(
       sites: sites,
       lives: lives,
-      skippedJarCount: skippedJarCount,
+      baseUrl: baseUrl,
+      inputs: jars,
       skippedPythonCount: skippedPythonCount,
       warnings: warnings,
     );
@@ -1112,47 +1138,14 @@ class SubscriptionLoader {
       return true;
     }
     if (_isJsPath(api)) return true;
-    final typeInt = rawType is num
-        ? rawType.toInt()
-        : int.tryParse((rawType ?? '').toString());
-    if (_isJsPath(ext)) {
-      // `ext` is a `.js` URL/path (e.g. type: 3 JS spider or drpy-style config).
-      if (typeInt == 3 || typeInt == null || api.isEmpty) {
-        return true;
-      }
-      final lowerApi = api.toLowerCase();
-      if (lowerApi.contains('drpy') ||
-          lowerApi.contains('js') ||
-          lowerApi.startsWith('csp_')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static bool _isUnsupportedAndroidJarSite(
-    dynamic rawType,
-    String api,
-    String jarField,
-  ) {
+    if (!_isJsPath(ext)) return false;
     final lowerApi = api.toLowerCase();
+    final jsSpider = lowerApi.contains('drpy') || lowerApi.contains('js');
+    if (lowerApi.startsWith('csp_')) return jsSpider;
     final typeInt = rawType is num
         ? rawType.toInt()
         : int.tryParse((rawType ?? '').toString());
-
-    if (typeInt == 3) {
-      // Standard TVBox Android JAR spider (`type: 3`, `csp_*`, `.jar`, or non-HTTP class).
-      if (lowerApi.startsWith('csp_') ||
-          lowerApi.endsWith('.jar') ||
-          jarField.isNotEmpty ||
-          !(lowerApi.startsWith('http://') || lowerApi.startsWith('https://'))) {
-        return true;
-      }
-    }
-    if (lowerApi.startsWith('csp_') || lowerApi.endsWith('.jar')) {
-      return true;
-    }
-    return false;
+    return jsSpider || typeInt == 3 || typeInt == null || api.isEmpty;
   }
 
   static SiteType? _detectSiteType(dynamic rawType, String api) {
@@ -1165,6 +1158,10 @@ class SubscriptionLoader {
           return SiteType.cmsXml;
         case 'panHtml':
           return SiteType.panHtml;
+        case 'appYsV2':
+          return SiteType.appYsV2;
+        case 'xbpq':
+          return SiteType.xbpq;
         case 'catvodJs':
           return SiteType.catvodJs;
       }
@@ -1285,5 +1282,68 @@ class SubscriptionLoader {
         .replaceAll(RegExp(r'^_+|_+$'), '');
     if (normalized.isEmpty) return 'site_$index';
     return normalized;
+  }
+}
+
+class _ParsedRoot {
+  _ParsedRoot({
+    this.sites = const [],
+    this.lives = const [],
+    this.warnings = const [],
+    this.skippedPythonCount = 0,
+    String? baseUrl,
+    List<JarSiteInput> inputs = const [],
+  }) : extractor = JarCompatExtractor(
+          baseUrl: baseUrl, nativeSites: inputs.isEmpty ? const [] : sites) {
+    jars = extractor.extractSync(inputs);
+  }
+
+  final List<SiteConfig> sites;
+  final List<LiveSourceConfig> lives;
+  final List<String> warnings;
+  final int skippedPythonCount;
+  final JarCompatExtractor extractor;
+  late final JarSyncExtractResult jars;
+
+  SubscriptionImportResult finish() {
+    final skipped = jars.skippedCount + jars.pendingRemoteExts.length;
+    final additions = jars.sites;
+    additions.sort((a, b) => a.rawIndex == b.rawIndex
+        ? a.site.order.compareTo(b.site.order)
+        : a.rawIndex.compareTo(b.rawIndex));
+    final used = additions.isEmpty ? <String>{} : sites.map((s) => s.key).toSet();
+    final merged = <SiteConfig>[];
+    var index = 0;
+    void insertBefore(int? limit) {
+      while (index < additions.length &&
+          (limit == null || additions[index].rawIndex < limit)) {
+        final entry = additions[index++];
+        var key = entry.site.key;
+        while (!used.add(key)) {
+          key = '${key}_${entry.rawIndex}';
+        }
+        merged.add(entry.site.copyWith(key: key, order: merged.length));
+      }
+    }
+
+    for (final site in sites) {
+      insertBefore(site.order);
+      merged.add(site.order == merged.length ? site : site.copyWith(order: merged.length));
+    }
+    insertBefore(null);
+    return SubscriptionImportResult(
+      sites: merged,
+      lives: lives,
+      skippedJarCount: skipped,
+      adaptedJarCount: jars.adaptedEntryCount,
+      skippedPythonCount: skippedPythonCount,
+      warnings: [
+        ...warnings,
+        if (merged.isNotEmpty && (jars.adaptedEntryCount > 0 || skipped > 0))
+          SubscriptionLoader.kJarCompatAppliedMessage
+        else if (skipped > 0)
+          lives.isEmpty ? SubscriptionLoader.kAndroidJarOnlyMessage : '已跳过 $skipped 个安卓 .jar 源，当前线路仅提供直播',
+      ],
+    );
   }
 }

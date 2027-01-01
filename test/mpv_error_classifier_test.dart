@@ -480,8 +480,8 @@ void main() {
     });
   });
 
-  test('app version metadata matches 1.0.41+42 release bump', () {
-    expect(kAppVersion, '1.0.41');
-    expect(kAppBuildNumber, 42);
+  test('app version metadata matches 1.0.42+43 release bump', () {
+    expect(kAppVersion, '1.0.42');
+    expect(kAppBuildNumber, 43);
   });
 }

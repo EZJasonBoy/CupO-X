@@ -13,8 +13,8 @@ import '../utils/sha256.dart';
 export '../utils/sha256.dart' show CupoSha256;
 
 /// Current compiled app version metadata (kept in sync with `pubspec.yaml`).
-const String kAppVersion = '1.0.41';
-const int kAppBuildNumber = 42;
+const String kAppVersion = '1.0.42';
+const int kAppBuildNumber = 43;
 
 /// Public community GitHub acceleration mirror or direct origin node.
 class UpdateMirrorNode {

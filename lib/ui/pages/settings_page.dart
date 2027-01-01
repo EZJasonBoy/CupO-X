@@ -164,6 +164,10 @@ class _SettingsPageState extends State<SettingsPage> {
             ? widget.sourceManager.storage.subscriptionUrl
             : url,
       );
+      if (res.hasJarCompatibilityApplied) {
+        _toast(SubscriptionLoader.kJarCompatAppliedMessage);
+        return;
+      }
       final multi = res.multiRepo;
       if (multi != null && multi.isMultiRepo) {
         if (res.sites.isEmpty && res.lives.isEmpty) {
@@ -208,7 +212,11 @@ class _SettingsPageState extends State<SettingsPage> {
         final imported = await widget.sourceManager.importSubscription(rawUrl);
         if (!mounted) return;
         _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
-        _toast('已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
+        _toast(imported.hasJarCompatibilityApplied
+            ? SubscriptionLoader.kJarCompatAppliedMessage
+            : imported.isAndroidJarOnly
+                ? SubscriptionLoader.kAndroidJarOnlyMessage
+                : '已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
       } catch (e) {
         if (mounted) {
           _toast('添加猫源失败：${HttpClient.redactCredentialsInText('$e')}');
@@ -273,7 +281,9 @@ class _SettingsPageState extends State<SettingsPage> {
           unawaited(_checkPanAccount(PanProvider.baidu));
         }
         setState(() {});
-        _toast('扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');
+        _toast(result.jarCompatApplied
+            ? SubscriptionLoader.kJarCompatAppliedMessage
+            : '扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');
       },
     );
   }
@@ -297,6 +307,8 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       if (res == null) {
         _toast('当前未保存外层多仓地址，无法远程刷新');
+      } else if (res.hasJarCompatibilityApplied) {
+        _toast(SubscriptionLoader.kJarCompatAppliedMessage);
       } else if (res.isAndroidJarOnly) {
         _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
       } else if (!res.usable) {
@@ -328,6 +340,10 @@ class _SettingsPageState extends State<SettingsPage> {
           await widget.sourceManager.importSubscriptionText(rawJson.trim());
       if (!mounted) return;
       _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
+      if (res.hasJarCompatibilityApplied) {
+        _toast(SubscriptionLoader.kJarCompatAppliedMessage);
+        return;
+      }
       final multi = res.multiRepo;
       if (res.sites.isEmpty && res.lives.isEmpty) {
         if (multi != null && multi.isMultiRepo) {
@@ -577,9 +593,9 @@ class _SettingsPageState extends State<SettingsPage> {
     return '已绑定 · $tier$quota';
   }
 
-  void _toast(String text) {
+  void _toast(String text, {Duration? duration}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    showCupoSnackBar(context, text, duration: duration);
   }
 
   // ---------------------------------------------------------------------------
@@ -753,7 +769,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                     ? Icons.cloud_done_rounded
                                     : (site.isCatvodJs
                                         ? Icons.code_rounded
-                                        : Icons.dns_outlined),
+                                        : site.isAppYsV2 || site.isXbpq
+                                            ? Icons.auto_fix_high_rounded
+                                            : Icons.dns_outlined),
                                 size: 18,
                                 color: site.isPanSite
                                     ? CupoColors.gold

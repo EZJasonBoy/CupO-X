@@ -247,6 +247,7 @@ class HttpClient {
     String url, {
     required Options options,
     SearchRequest? directSearch,
+    bool Function(Uri)? allowRedirect,
     String method = 'GET',
     Map<String, dynamic>? queryParameters,
     Object? data,
@@ -280,7 +281,11 @@ class HttpClient {
           : await _searchDirectHop<T>(directSearch, url, hop);
       request?.check();
       final location = response.headers.value('location');
-      if (!redirect(response.statusCode) || location == null) return response;
+      if (!redirect(response.statusCode)) return response;
+      if (location == null || location.trim().isEmpty) {
+        if (allowRedirect == null) return response;
+        throw const FormatException('重定向缺少目标地址');
+      }
       if (hops >= _dio.options.maxRedirects) {
         throw DioException(
             requestOptions: response.requestOptions, message: '重定向次数过多');
@@ -290,6 +295,9 @@ class HttpClient {
       final to = Uri.parse(url);
       if (to.scheme != 'http' && to.scheme != 'https') {
         throw const FormatException('不支持的重定向协议');
+      }
+      if (allowRedirect != null && !allowRedirect(to)) {
+        throw const FormatException('不允许的重定向地址');
       }
       if (from.origin != to.origin) {
         headers.removeWhere((k, _) => const {
@@ -403,6 +411,7 @@ class HttpClient {
 
   Future<Response<List<int>>> getBytesResponse(
     String url, {
+    bool Function(Uri)? allowRedirect,
     Map<String, dynamic>? queryParameters,
     Map<String, String>? headers,
     bool mobileUa = false,
@@ -417,6 +426,7 @@ class HttpClient {
     };
     return _request<List<int>>(
       auth.cleanUrl,
+      allowRedirect: allowRedirect,
       queryParameters: queryParameters,
       options: Options(
         headers: mergedHeaders,

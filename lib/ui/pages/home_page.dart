@@ -105,7 +105,7 @@ class _HomePageState extends State<HomePage> {
       sourceManager: widget.sourceManager,
     );
     if (!mounted || msg == null || msg.isEmpty) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    showCupoSnackBar(context, msg);
   }
 
   Future<void> _showLanPushQrDialog() async {
@@ -116,9 +116,8 @@ class _HomePageState extends State<HomePage> {
       readyHint: '手机连同一 Wi-Fi 扫码，即可一键推送 TVBox 订阅、网盘站、直播源或网盘 Cookie',
       onPushApplied: (_, result) {
         if (!mounted || !result.ok) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('扫码导源成功：${result.message}')),
-        );
+        showCupoSnackBar(context,
+            result.jarCompatApplied ? result.message : '扫码导源成功：${result.message}');
       },
     );
   }

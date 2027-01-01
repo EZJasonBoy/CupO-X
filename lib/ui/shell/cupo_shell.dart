@@ -759,7 +759,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
     );
     if (!mounted) return;
     if (msg != null && msg.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      showCupoSnackBar(context, msg);
     }
     setState(() => _railFocused = false);
     _focusContentFirst();
@@ -818,7 +818,9 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
                             ? Icons.local_fire_department_rounded
                             : (s.isPanSite
                                 ? Icons.cloud_done_rounded
-                                : Icons.dns_outlined),
+                                : s.isAppYsV2 || s.isXbpq
+                                    ? Icons.auto_fix_high_rounded
+                                    : Icons.dns_outlined),
                         color: isDouban
                             ? CupoColors.red
                             : (s.isPanSite
