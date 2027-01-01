@@ -129,6 +129,7 @@ class SourceManager extends ChangeNotifier {
   int get selectionRevision => _operation;
   String get activeSourceId => activeSite?.sourceId ?? '';
   String _subscriptionUrl = '';
+  String get subscriptionUrl => _subscriptionUrl;
   final _inspections = <String, StoreHouseInspectionResult>{};
   int _liveSourcesRevision = 0;
   String _lastImportedLiveUrl = '';
@@ -565,7 +566,7 @@ class SourceManager extends ChangeNotifier {
     String url, {
     String name = '',
   }) async {
-    final trimmedUrl = url.trim();
+    final trimmedUrl = HttpClient.normalizeUrl(url);
     final uri = Uri.tryParse(trimmedUrl);
     if (uri == null ||
         (uri.scheme != 'http' && uri.scheme != 'https') ||

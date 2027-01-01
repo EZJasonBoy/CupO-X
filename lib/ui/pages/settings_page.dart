@@ -54,7 +54,8 @@ class SettingsPage extends StatefulWidget {
     final trimmedPersisted = persistedRealUrl.trim();
     if (trimmedInput.isEmpty) return '';
     if (trimmedPersisted.isNotEmpty &&
-        trimmedInput == HttpClient.maskUserInfoForDisplay(trimmedPersisted)) {
+        (trimmedInput == HttpClient.maskUserInfoForDisplay(trimmedPersisted) ||
+            trimmedInput == HttpClient.formatUrlForDisplay(trimmedPersisted))) {
       return trimmedPersisted;
     }
     return trimmedInput;
@@ -78,7 +79,7 @@ class _SettingsPageState extends State<SettingsPage> {
   void _syncSubscriptionUrlField(String realUrl) {
     final trimmed = realUrl.trim();
     _persistedSubscriptionUrl = trimmed;
-    _subUrlController.text = HttpClient.maskUserInfoForDisplay(trimmed);
+    _subUrlController.text = HttpClient.formatUrlForDisplay(trimmed);
   }
 
   @override
@@ -616,6 +617,34 @@ class _SettingsPageState extends State<SettingsPage> {
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
 
+    // Keep all four TV actions above the first site, even with wider fonts.
+    final importActions = Wrap(
+      spacing: 10,
+      runSpacing: 8,
+      children: [
+        FilledButton.tonalIcon(
+          onPressed: _showLanPushQrDialog,
+          icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+          label: const Text('手机扫码推送（订阅 / 直播源）'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _showPasteJsonImportDialog,
+          icon: const Icon(Icons.data_object_rounded, size: 18),
+          label: const Text('粘贴 JSON 导入'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _showAddSiteDialog,
+          icon: const Icon(Icons.add_rounded, size: 18),
+          label: const Text('手动添加站源'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _showAddLiveDialog,
+          icon: const Icon(Icons.live_tv_rounded, size: 18),
+          label: const Text('添加直播 M3U / TXT'),
+        ),
+      ],
+    );
+
     final quarkBound = initialized && storage.quarkCookie.trim().isNotEmpty;
     final viewPadding = MediaQuery.paddingOf(context);
 
@@ -700,32 +729,19 @@ class _SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                     const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 10,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          onPressed: _showLanPushQrDialog,
-                          icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                          label: const Text('手机扫码推送（订阅 / 直播源）'),
+                    if (isWide && sites.isNotEmpty)
+                      Padding(
+                        // Keep Down clear of the delete column.
+                        padding: const EdgeInsets.only(
+                          right: _deleteSize + _deleteGap,
                         ),
-                        OutlinedButton.icon(
-                          onPressed: _showPasteJsonImportDialog,
-                          icon: const Icon(Icons.data_object_rounded, size: 18),
-                          label: const Text('粘贴 JSON 导入'),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: importActions,
                         ),
-                        OutlinedButton.icon(
-                          onPressed: _showAddSiteDialog,
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text('手动添加站源'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _showAddLiveDialog,
-                          icon: const Icon(Icons.live_tv_rounded, size: 18),
-                          label: const Text('添加直播 M3U / TXT'),
-                        ),
-                      ],
-                    ),
+                      )
+                    else
+                      importActions,
                     if (widget.sourceManager.isMultiRepo &&
                         widget.sourceManager.multiRepoConfig != null) ...[
                       const SizedBox(height: 14),
@@ -745,102 +761,21 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                       const SizedBox(height: 8),
                       for (final site in sites)
-                        Container(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            color: site.key == activeKey
-                                ? CupoColors.red.withValues(alpha: 0.12)
-                                : CupoColors.surfaceElevated,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: site.key == activeKey
-                                  ? CupoColors.red
-                                  : CupoColors.hairline,
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                site.isPanSite
-                                    ? Icons.cloud_done_rounded
-                                    : (site.isCatvodJs
-                                        ? Icons.code_rounded
-                                        : site.isAppYsV2 || site.isXbpq
-                                            ? Icons.auto_fix_high_rounded
-                                            : Icons.dns_outlined),
-                                size: 18,
-                                color: site.isPanSite
-                                    ? CupoColors.gold
-                                    : (site.isCatvodJs
-                                        ? const Color(0xFF38BDF8)
-                                        : CupoColors.textSecondary),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      site.name,
-                                      style: const TextStyle(
-                                        color: CupoColors.textPrimary,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${site.type.name} · ${HttpClient.maskUserInfoForDisplay(site.apiUrl)}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: CupoColors.textMuted,
-                                        fontSize: 11.5,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (site.key == activeKey)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: CupoColors.red,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: const Text(
-                                    '当前',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                )
-                              else
-                                TextButton(
-                                  onPressed: () =>
-                                      widget.sourceManager.setActiveSite(site.key),
-                                  child: const Text('设为当前'),
-                                ),
-                              IconButton(
-                                onPressed: () =>
-                                    widget.sourceManager.removeSite(site.key),
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 18,
-                                  color: CupoColors.textMuted,
-                                ),
-                                tooltip: '删除站源',
-                              ),
-                            ],
-                          ),
+                        _ImportedSiteTile(
+                          site: site,
+                          isCurrent: site.key == activeKey,
+                          onSelect: () {
+                            if (site.key == activeKey) {
+                              _toast('当前片源已是「${site.name}」');
+                              return;
+                            }
+                            unawaited(widget.sourceManager.setActiveSite(site.key));
+                            _toast('已切换当前片源：${site.name}');
+                          },
+                          onDelete: () {
+                            unawaited(widget.sourceManager.removeSite(site.key));
+                            _toast('已删除站源：${site.name}');
+                          },
                         ),
                     ],
                     if (lives.isNotEmpty) ...[
@@ -874,7 +809,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           subtitle: Text(
                             StorageService.isLocalLiveSourceUrl(live.url)
                                 ? '本地导入直播源 (M3U / TXT)'
-                                : live.url,
+                                : HttpClient.formatUrlForDisplay(live.url),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -882,14 +817,10 @@ class _SettingsPageState extends State<SettingsPage> {
                               fontSize: 11.5,
                             ),
                           ),
-                          trailing: IconButton(
-                            onPressed: () =>
+                          trailing: _deleteSourceButton(
+                            tooltip: '删除直播源',
+                            onTap: () =>
                                 widget.sourceManager.removeLiveSource(live.url),
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              size: 18,
-                              color: CupoColors.textMuted,
-                            ),
                           ),
                         ),
                     ],
@@ -1881,6 +1812,171 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+const _deleteSize = 40.0;
+const _deleteGap = 8.0;
+
+Widget _deleteSourceButton({
+  Key? key,
+  required String tooltip,
+  required VoidCallback onTap,
+}) {
+  return CupoFocusableBox(
+    key: key,
+    onTap: onTap,
+    ensureVisibleOnFocus: true,
+    builder: (_, focused, hovered) => Tooltip(
+      message: tooltip,
+      child: Container(
+        width: _deleteSize,
+        height: _deleteSize,
+        decoration: BoxDecoration(
+          color: focused || hovered
+              ? CupoColors.red.withValues(alpha: 0.24)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          border: focused ? Border.all(color: Colors.white, width: 2.2) : null,
+        ),
+        child: Icon(
+          Icons.delete_outline_rounded,
+          size: 18,
+          color: focused || hovered ? Colors.white : CupoColors.textMuted,
+        ),
+      ),
+    ),
+  );
+}
+
+class _ImportedSiteTile extends StatelessWidget {
+  const _ImportedSiteTile({
+    required this.site,
+    required this.isCurrent,
+    required this.onSelect,
+    required this.onDelete,
+  });
+
+  final SiteConfig site;
+  final bool isCurrent;
+  final VoidCallback onSelect;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isCurrent ? CupoColors.red : CupoColors.hairline;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: CupoFocusableBox(
+              key: ValueKey('settings_site_tile_${site.key}'),
+              ensureVisibleOnFocus: true,
+              onTap: onSelect,
+              builder: (_, focused, hovered) => Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: focused || hovered
+                      ? Colors.white.withValues(alpha: 0.16)
+                      : isCurrent
+                          ? CupoColors.red.withValues(alpha: 0.14)
+                          : CupoColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: focused ? Colors.white : accent,
+                    width: focused ? 2.2 : 1.2,
+                  ),
+                  boxShadow: focused
+                      ? const [BoxShadow(color: Colors.white24, blurRadius: 10)]
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      site.isPanSite
+                          ? Icons.cloud_done_rounded
+                          : (site.isCatvodJs
+                              ? Icons.code_rounded
+                              : site.isAppYsV2 || site.isXbpq
+                                  ? Icons.auto_fix_high_rounded
+                                  : Icons.dns_outlined),
+                      size: 18,
+                      color: site.isPanSite
+                          ? CupoColors.gold
+                          : (site.isCatvodJs
+                              ? const Color(0xFF38BDF8)
+                              : CupoColors.textSecondary),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            site.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: CupoColors.textPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '${site.type.name} · ${HttpClient.formatUrlForDisplay(site.apiUrl)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: CupoColors.textMuted,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (isCurrent)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: CupoColors.red,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Row(
+                          children: [
+                            Icon(Icons.check_rounded, size: 14, color: Colors.white),
+                            SizedBox(width: 3),
+                            Text(
+                              '当前',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      const Text(
+                        '设为当前',
+                        style: TextStyle(color: CupoColors.textSecondary, fontSize: 12),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: _deleteGap),
+          _deleteSourceButton(
+            key: ValueKey('settings_site_delete_${site.key}'),
+            tooltip: '删除站源',
+            onTap: onDelete,
+          ),
+        ],
       ),
     );
   }

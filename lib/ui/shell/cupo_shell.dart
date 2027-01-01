@@ -11,6 +11,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
 import '../../core/utils/episode_version_grouper.dart';
+import '../../core/utils/http_client.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
 import '../pages/detail_page.dart';
@@ -770,15 +771,41 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final isMultiRepo = widget.sourceManager.isMultiRepo;
     final activeRepoLabel = widget.sourceManager.activeRepoDisplayName;
+    final subscriptionUrl = widget.sourceManager.subscriptionUrl;
+    String? source;
+    if (isMultiRepo) {
+      source = '当前多仓：$activeRepoLabel';
+    } else if (subscriptionUrl.isNotEmpty) {
+      final displaySub = HttpClient.formatUrlForDisplay(subscriptionUrl)
+          .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '');
+      source = '当前订阅：$displaySub';
+    }
+    final importedSitesCount = widget.sourceManager.sites.length;
     var openRepoSwitcherAfterClose = false;
 
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('切换当前片源'),
+        title: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('切换当前片源'),
+            if (source != null)
+              Text(
+                '$source · 共 $importedSitesCount 个可用站源',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: CupoColors.textSecondary,
+                ),
+              ),
+          ],
+        ),
         content: SizedBox(
           width: 380,
-          height: (sites.length * 58.0).clamp(120.0, 420.0),
+          height: (sites.length * 70.0).clamp(140.0, 420.0),
           child: ListView.separated(
             itemCount: sites.length,
             separatorBuilder: (_, _) => const SizedBox(height: 6),

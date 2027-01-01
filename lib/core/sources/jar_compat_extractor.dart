@@ -347,6 +347,8 @@ class JarCompatExtractor {
           'api',
           'apiUrl',
           'site',
+          'siteUrl',
+          'site_url',
           'url',
           'host',
           'baseUrl',

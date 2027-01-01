@@ -126,14 +126,7 @@ class HttpClient {
           q = (q - t) ~/ (36 - t);
         }
         digit(q);
-        var d = delta ~/ (handled == basic.length ? 700 : 2);
-        d += d ~/ (handled + 1);
-        bias = 0;
-        while (d > 455) {
-          d ~/= 35;
-          bias += 36;
-        }
-        bias += 36 * d ~/ (d + 38);
+        bias = _adaptBias(delta, handled + 1, handled == basic.length);
         delta = 0;
         handled++;
       }
@@ -141,6 +134,75 @@ class HttpClient {
       n++;
     }
     return out.toString();
+  }
+
+  // RFC 3492 §6.1, shared by the encoder and decoder.
+  static int _adaptBias(int delta, int count, bool first) {
+    var d = delta ~/ (first ? 700 : 2);
+    d += d ~/ count;
+    var bias = 0;
+    while (d > 455) {
+      d ~/= 35;
+      bias += 36;
+    }
+    return bias + 36 * d ~/ (d + 38);
+  }
+
+  // RFC 3492 §6.2. Keep malformed DNS labels verbatim.
+  static String _decodePunycodeLabel(String label) {
+    if (label.length > 63 || !label.toLowerCase().startsWith('xn--')) {
+      return label;
+    }
+    final input = label.substring(4);
+    final delimiter = input.lastIndexOf('-');
+    if (delimiter == 0 ||
+        delimiter == input.length - 1 ||
+        input.contains(RegExp('[^a-zA-Z0-9-]'))) {
+      return label;
+    }
+    final points = <int>[
+      if (delimiter > 0) ...input.substring(0, delimiter).codeUnits,
+    ];
+    var pos = delimiter + 1, n = 128, i = 0, bias = 72;
+    while (pos < input.length) {
+      final oldI = i;
+      final count = points.length + 1;
+      // Bound the variable-length integer before multiplication or addition.
+      final limit = (0x110000 - n) * count - 1;
+      var weight = 1;
+      for (var k = 36;; k += 36) {
+        if (pos == input.length) return label;
+        final c = input.codeUnitAt(pos++);
+        final digit = c <= 57 ? c - 22 : (c | 32) - 97;
+        if (digit > (limit - i) ~/ weight) return label;
+        i += digit * weight;
+        final t = (k - bias).clamp(1, 26);
+        if (digit < t) break;
+        weight *= 36 - t;
+      }
+      bias = _adaptBias(i - oldI, count, oldI == 0);
+      n += i ~/ count;
+      if (n < 0xa0 || (n >= 0xd800 && n <= 0xdfff)) return label;
+      i %= count;
+      points.insert(i, n);
+      i++;
+    }
+    return String.fromCharCodes(points);
+  }
+
+  static final _displayHost = RegExp(
+    r'^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//(?:[^/?#@]*@)?([^:/?#@\[\]]+)',
+  );
+
+  /// Display only. Preserve everything outside the masked URL's host.
+  static String formatUrlForDisplay(String rawUrl) {
+    final masked = maskUserInfoForDisplay(rawUrl);
+    final match = _displayHost.firstMatch(masked);
+    if (match == null) return masked;
+    final host = match[1]!;
+    if (!host.toLowerCase().contains('xn--')) return masked;
+    final display = host.split('.').map(_decodePunycodeLabel).join('.');
+    return masked.replaceRange(match.end - host.length, match.end, display);
   }
 
   /// Strips embedded `user:pass@` from [rawUrl] so Dart `Dio`/`HttpClient`/DoH
